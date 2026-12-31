@@ -1,6 +1,7 @@
 # Disklet TUI: three design directions
 
-Status: proposal for the phase 2 checkpoint. Nothing here is built yet.
+Status: decided. Direction A, Columns, was chosen on 2026-12-31 and then revised; its current screens
+are in [columns.md](columns.md). This proposal, including its recommendation of B, is kept for reference.
 
 Disklet scans a disk or folder, shows what takes the space, and lets the user mark things, review
 the list, and move them to the Trash. The reference is the macOS Storage clean-up window: category
