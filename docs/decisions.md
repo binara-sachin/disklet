@@ -25,3 +25,49 @@ Chosen by the project owner on 2026-12-31 after seeing all three directions rend
 - While the user types `delete` to confirm a permanent delete, only the word, `enter` and `esc` work. Dry run cannot be switched by accident.
 
 The revised screens, layout rules and key bindings are in [design/columns.md](design/columns.md). Rendered versions are on the [design canvas](https://claude.ai/artifact/FLZkvjZAoxr92LeHTKfrdM), which is private to the owner.
+
+## Defaults taken at the design checkpoint
+
+The owner chose the direction and said to continue; the questions left unanswered use the defaults proposed at the checkpoint.
+
+- The name stays Disklet. An npm library and a small Windows utility share the name; neither is a CLI or a Homebrew formula.
+- The licence stays MIT.
+- Duplicates are in v0.1, hashed on demand.
+- v0.1 ships GitHub release binaries only. Nothing is published to crates.io or Homebrew.
+- Benchmarks use a generated tree. The owner's home folder is not scanned for published numbers.
+
+## Architecture: one writer, batches over a channel
+
+Worker threads walk directories on a dedicated rayon pool and send one batch per directory over an unbounded channel. The UI thread owns the tree and applies batches between frames, within a time budget. There are no locks around the tree, so drawing never waits on the scan.
+
+## Sizes are disk usage, in decimal units
+
+Sizes are allocated blocks (`st_blocks * 512`) on Unix, as `du` reports, and file length elsewhere. Hard-linked files are counted once. Display uses decimal units (1 GB = 1000 MB), as Finder does.
+
+## The scan stays on one filesystem
+
+By default a directory on a different device from the scan root is listed but not walked. This avoids double counting through macOS firmlinks and wandering into network mounts. `--cross-filesystems` turns it off.
+
+## Symlinks are never followed
+
+The scanner reports a symlink as its own small entry and never descends through it. Deletion removes the link, never its target, and refuses any item whose real parent folder is outside the scan root.
+
+## Categories are rule-based
+
+Build artifacts are matched by folder name plus, for ambiguous names such as `target`, `dist` and `build`, a marker file next to them (`Cargo.toml`, `package.json`). Caches are known locations under the home folder. Nothing inside a matched folder is classified again, and large files inside one are not listed separately.
+
+## Protected paths come in two kinds
+
+Some paths are protected as a whole subtree (`/System`, `~/.ssh`). Others are protected only themselves (`~/Documents`, `/tmp`), so their contents can still be removed. Any ancestor of the home folder or the scan root is protected. The check runs when a row is drawn and again, against the real filesystem, immediately before removal.
+
+## Trash uses NSFileManager on macOS
+
+The `trash` crate defaults to scripting Finder, which needs an automation permission prompt and is slow. Disklet uses the NSFileManager method instead. Items land in the Trash but may not offer Finder's "Put Back", so the copy says "can be recovered from there".
+
+## The default scan target is the home folder
+
+`disklet` with no argument scans the home folder, because the tool is a cleaner first and a `du` replacement second. A path argument scans that folder.
+
+## The real-Trash test is opt-in
+
+One test moves a fixture file to the real system Trash. It runs only when `DISKLET_TEST_REAL_TRASH=1`, which CI sets, so running the tests locally never adds to a developer's Trash.
