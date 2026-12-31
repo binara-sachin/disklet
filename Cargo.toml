@@ -1,0 +1,17 @@
+[package]
+name = "disklet"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A fast terminal disk-space cleaner"
+license = "MIT"
+repository = "https://github.com/binara-sachin/disklet"
+keywords = ["disk", "cleanup", "tui", "cli", "storage"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
