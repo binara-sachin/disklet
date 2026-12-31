@@ -34,3 +34,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
       - run: cargo test --locked
+        env:
+          DISKLET_TEST_REAL_TRASH: "1"
