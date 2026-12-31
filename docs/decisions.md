@@ -24,4 +24,4 @@ Chosen by the project owner on 2026-12-31 after seeing all three directions rend
 - Views are numbered, and `1` to `7` jump to them at every terminal size.
 - While the user types `delete` to confirm a permanent delete, only the word, `enter` and `esc` work. Dry run cannot be switched by accident.
 
-The current screens are on the [design canvas](https://claude.ai/artifact/FLZkvjZAoxr92LeHTKfrdM), which is private to the owner.
+The revised screens, layout rules and key bindings are in [design/columns.md](design/columns.md). Rendered versions are on the [design canvas](https://claude.ai/artifact/FLZkvjZAoxr92LeHTKfrdM), which is private to the owner.
