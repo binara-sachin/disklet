@@ -905,19 +905,22 @@ fn the_review_list_scrolls() {
     }
     key(&mut app, 'x');
     let text = screen(&mut app);
-    assert_has(&text, "~/file00.bin");
+    assert_has(&text, &format!("~{}file00.bin", std::path::MAIN_SEPARATOR));
     assert_has(&text, "more");
     assert_has(&text, "↑↓  scroll");
     assert!(!text.contains("above"), "{text}");
     press(&mut app, KeyCode::Down);
     let text = screen(&mut app);
     assert_has(&text, "… 2 above");
-    assert!(!text.contains("~/file00.bin"), "{text}");
+    assert!(
+        !text.contains(&format!("~{}file00.bin", std::path::MAIN_SEPARATOR)),
+        "{text}"
+    );
     for _ in 0..40 {
         key(&mut app, 'j');
     }
     let text = screen(&mut app);
-    assert_has(&text, "~/file29.bin");
+    assert_has(&text, &format!("~{}file29.bin", std::path::MAIN_SEPARATOR));
     assert!(!text.contains(" more"), "{text}");
     // Arrows still scroll while the word is typed.
     key(&mut app, 'D');
@@ -925,7 +928,7 @@ fn the_review_list_scrolls() {
         press(&mut app, KeyCode::Up);
     }
     let text = screen(&mut app);
-    assert_has(&text, "~/file00.bin");
+    assert_has(&text, &format!("~{}file00.bin", std::path::MAIN_SEPARATOR));
     assert_has(&text, "↑↓ scroll");
 }
 

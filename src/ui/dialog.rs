@@ -115,7 +115,7 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     let dry = app.config.dry_run;
     let permanent = review.permanent;
     let plan = &review.plan;
-    let count = items_text(plan.items.len());
+    let count = items_text(plan.items.len().saturating_sub(review.refused.len()));
     let title = match (dry, permanent) {
         (false, false) => format!("Move {count} to Trash"),
         (false, true) => format!("Delete {count} permanently"),
@@ -438,7 +438,7 @@ pub(super) fn result(buf: &mut Buffer, app: &App, layout: Layout, report: &Repor
         lines.push(blank());
         for (path, reason) in failures.iter().take(5) {
             let text = format!("  {}: {reason}", truncate_middle(path, 40));
-            lines.push(line(truncate_middle(&text, 76), fg(Color::Red)));
+            lines.push(line(truncate_middle(&text, 74), fg(Color::Red)));
         }
         if failures.len() > 5 {
             lines.push(line(

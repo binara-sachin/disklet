@@ -39,7 +39,7 @@ pub struct Args {
     #[arg(long, value_name = "DAYS", default_value_t = 180)]
     pub old_download_days: u32,
 
-    /// Scanner threads (0 = auto)
+    /// Scanner threads (0 = auto, at most 256)
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub threads: usize,
 
@@ -97,7 +97,7 @@ impl Args {
     /// Scanner settings implied by the arguments.
     pub fn scan_options(&self) -> ScanOptions {
         ScanOptions {
-            threads: self.threads,
+            threads: self.threads.min(256),
             cross_filesystems: self.cross_filesystems,
         }
     }

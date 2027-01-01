@@ -181,7 +181,8 @@ impl Layout {
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let buf = frame.buffer_mut();
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+    app.too_small = area.width < MIN_WIDTH || area.height < MIN_HEIGHT;
+    if app.too_small {
         let width = usize::from(area.width);
         // The sizes are kept whole: only the words before them wrap.
         let needs = "Disklet needs at least";

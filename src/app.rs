@@ -214,6 +214,8 @@ pub(crate) enum Dialog {
 
 /// The application state.
 pub struct App {
+    /// Set by the last draw when the terminal was too small to show anything.
+    pub(crate) too_small: bool,
     pub(crate) config: AppConfig,
     pub(crate) safety: SafetyContext,
     scanner: Scanner,
@@ -331,6 +333,7 @@ impl App {
             dirty: false,
             rebuilt: Instant::now(),
             quit: false,
+            too_small: false,
             dry_run_locked: false,
             rescans: Vec::new(),
         };
@@ -1197,6 +1200,16 @@ impl App {
         }
         // Ctrl+Alt (AltGr) falls through as a character.
         if mods == KeyModifiers::ALT {
+            return;
+        }
+        // Nothing is visible, so nothing but quitting is accepted; a removal in
+        // progress still finishes first.
+        if self.too_small {
+            if key.code == KeyCode::Char('q')
+                && !matches!(self.dialog, Some(Dialog::Removing { .. }))
+            {
+                self.quit();
+            }
             return;
         }
         if matches!(self.dialog, Some(Dialog::Removing { .. })) {

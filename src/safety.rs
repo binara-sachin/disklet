@@ -50,9 +50,7 @@ impl std::fmt::Display for Refusal {
             }
             Refusal::MountPoint => f.write_str("this folder is a mount point"),
             Refusal::SharedFolder => {
-                f.write_str(
-                    "another user could change this path; rerun with --allow-shared-folders to remove it",
-                )
+                f.write_str("others can write to this folder; see --allow-shared-folders")
             }
             Refusal::NoTrash => {
                 f.write_str("it cannot go to the Trash from here; use permanent delete (D)")
