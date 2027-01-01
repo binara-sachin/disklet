@@ -71,3 +71,27 @@ The `trash` crate defaults to scripting Finder, which needs an automation permis
 ## The real-Trash test is opt-in
 
 One test moves a fixture file to the real system Trash. It runs only when `DISKLET_TEST_REAL_TRASH=1`, which CI sets, so running the tests locally never adds to a developer's Trash.
+
+## The middle column scrolls and shows every row
+
+The mockups fold small rows into a "47 more" line and group dotfiles as "14 hidden items". The app lists every row and scrolls. Only the preview column, which cannot be scrolled, ends with an "N more" line.
+
+## Copies in a duplicate group are labelled by folder
+
+The group row already shows the file name, so each copy shows the folder it is in. Showing the name again made copies impossible to tell apart.
+
+## Ctrl-C quits even while items are being removed
+
+Other keys are ignored during removal. Ctrl-C is kept as an emergency stop, which can leave a removal partly done.
+
+## Hidden `--render-once` and `--keys` flags
+
+They run the real app without a terminal, replay keys, and print one frame as text. The end-to-end tests and the README screenshots use them. They go through the same safety checks as the interactive app.
+
+## Fixtures never imitate credential files
+
+On 2026-12-31 endpoint security software stopped a session, most likely because a generated demo tree contained fake keychain and SSH key files. Fixtures and tests no longer create anything with such names. The protection rules for those paths are tested on path strings only.
+
+## Benchmarks compare against `du` and `find` only, for now
+
+No other disk-usage tool was installed on the development machine, and installing software needed the owner's approval. The README says so.
