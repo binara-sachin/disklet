@@ -183,7 +183,7 @@ const ARTIFACTS: &[Artifact] = &[
         markers: &["Package.swift"],
         suffixes: &[".xcodeproj", ".xcworkspace"],
         tool: "xcode",
-        hint: Some("Xcode rebuilds it"),
+        hint: None,
     },
     artifact("Pods", &["Podfile"], "pods", Some("pod install")),
     artifact(".terraform", &[], "tf", Some("terraform init")),

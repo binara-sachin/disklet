@@ -581,8 +581,7 @@ impl App {
                 .into_iter()
                 .map(|id| {
                     let path = self.tree.path(id);
-                    let relative = path.strip_prefix(self.tree.root_path()).unwrap_or(&path);
-                    self.node_row(id, display_name(relative.as_os_str()))
+                    self.node_row(id, copy_label(&path, self.tree.root_path()))
                 })
                 .collect(),
             None => match self.view {
@@ -1003,5 +1002,16 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.cancel_dupes.store(true, Atomic::Relaxed);
+    }
+}
+
+/// Label for one copy in a duplicate group: the folder it is in, relative to the root.
+///
+/// The group row already shows the file name, so the folder is what tells copies apart.
+pub(crate) fn copy_label(path: &std::path::Path, root: &std::path::Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    match relative.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => display_name(parent.as_os_str()),
+        _ => display_name(relative.as_os_str()),
     }
 }

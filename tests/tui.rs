@@ -438,9 +438,9 @@ fn duplicates_are_grouped_and_copies_listed() {
     );
     press(&mut app, KeyCode::Right);
     let text = screen(&mut app);
-    let sep = std::path::MAIN_SEPARATOR;
+    // Each copy is labelled with the folder it is in.
     for dir in ["a", "b", "c"] {
-        assert_has(&text, &format!("[ ] {dir}{sep}copy.bin"));
+        assert_has(&text, &format!("[ ] {dir} "));
     }
     for _ in 0..3 {
         key(&mut app, ' ');

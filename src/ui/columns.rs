@@ -386,6 +386,9 @@ fn kind_lines(app: &App, id: NodeId) -> Vec<String> {
         }
         return lines;
     }
+    if node.kind == EntryKind::Symlink {
+        lines.push("Symbolic link; its target is kept".to_string());
+    }
     let listed = |category| app.tree.items(category).contains(&id);
     if node.kind == EntryKind::File && listed(Category::LargeFiles) {
         lines.push("Large file".to_string());
@@ -501,8 +504,7 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
         let label = match row.key {
             Key::Group(_) => {
                 let path = app.tree.path(id);
-                let relative = path.strip_prefix(app.tree.root_path()).unwrap_or(&path);
-                display_name(relative.as_os_str())
+                crate::app::copy_label(&path, app.tree.root_path())
             }
             Key::Node(_) => display_name(&node.name),
         };
