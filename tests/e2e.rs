@@ -1,3 +1,6 @@
+// Some helpers are only used by tests that need Unix permissions or links.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 //! End-to-end: drives the real binary against a fixture tree in a temp folder.
 //!
 //! The hidden `--render-once` and `--keys` flags run the same app as the

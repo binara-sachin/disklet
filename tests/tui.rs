@@ -1,3 +1,6 @@
+// Some helpers are only used by tests that need Unix permissions or links.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 //! Drives the terminal interface against fixtures in temporary directories.
 
 use std::io;
@@ -1005,13 +1008,15 @@ fn the_review_shows_refused_items_and_lost_copies_together() {
     let text = screen(&mut app);
     chmod(0o755);
     let tree = app.tree();
+    // The files themselves: a folder's own size differs between filesystems.
     let copies: u64 = tree
         .node(tree.root())
         .children
         .iter()
         .map(|&id| tree.node(id))
         .filter(|node| &*node.name != "open")
-        .map(|node| node.size)
+        .flat_map(|node| node.children.iter())
+        .map(|&id| tree.node(id).size)
         .sum();
     assert_has(&text, "1 item can't be removed and will be skipped");
     assert_has(&text, "All copies of copy.bin are marked.");

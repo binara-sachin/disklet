@@ -1,3 +1,6 @@
+// Some helpers are only used by tests that need Unix permissions or links.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 //! End-to-end deletion-safety tests. Every test works only on its own temporary fixture.
 
 use std::fs;

@@ -1,3 +1,6 @@
+// Some helpers are only used by tests that need Unix permissions or links.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
