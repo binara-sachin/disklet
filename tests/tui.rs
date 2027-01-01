@@ -5,7 +5,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use disklet::app::{App, AppConfig};
@@ -1028,4 +1028,162 @@ fn the_review_shows_refused_items_and_lost_copies_together() {
     // Only the two copies are counted.
     assert_has(&text, &format!("{}   will be freed", human_size(copies)));
     assert_has(&text, "2 files");
+}
+
+/// Holds every call until the test lets it go.
+struct Gate(Mutex<mpsc::Receiver<io::Result<()>>>);
+
+impl Gate {
+    fn new() -> (mpsc::Sender<io::Result<()>>, Arc<Gate>) {
+        let (tx, rx) = mpsc::channel();
+        (tx, Arc::new(Gate(Mutex::new(rx))))
+    }
+
+    fn wait(&self) -> io::Result<()> {
+        let answer = self.0.lock().unwrap().recv();
+        answer.unwrap_or_else(|_| Err(io::Error::other("the test ended")))
+    }
+}
+
+impl Remover for Gate {
+    fn trash(&self, _: &Path) -> io::Result<()> {
+        self.wait()
+    }
+    fn delete_permanently(&self, _: &Path) -> io::Result<()> {
+        self.wait()
+    }
+}
+
+/// Pumps until the screen holds `part`.
+fn pump_until(app: &mut App, part: &str) -> String {
+    let start = Instant::now();
+    loop {
+        app.pump(Duration::from_millis(20));
+        let text = screen_at(app, 80, 24);
+        if text.contains(part) {
+            return text;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no {part:?} in:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The line of the checklist that names `path`.
+fn row<'a>(text: &'a str, path: &str) -> &'a str {
+    let wanted = format!("{path} ");
+    text.lines()
+        .find(|line| line.contains(&wanted))
+        .unwrap_or_else(|| panic!("no row {path} in:\n{text}"))
+}
+
+/// An app that is moving `media` and then `project` to the Trash.
+fn removing_two(f: &Fixture) -> (mpsc::Sender<io::Result<()>>, App) {
+    let (gate, remover) = Gate::new();
+    let mut app = f.app(remover);
+    settle(&mut app);
+    for name in ["media", "project"] {
+        select(&mut app, name);
+        key(&mut app, ' ');
+    }
+    key(&mut app, 'x');
+    press(&mut app, KeyCode::Enter);
+    (gate, app)
+}
+
+#[test]
+fn removal_shows_each_item_as_it_goes() {
+    let f = Fixture::standard();
+    let (gate, mut app) = removing_two(&f);
+    let text = screen_at(&mut app, 80, 24);
+    println!("{text}");
+    assert_has(&text, "Moving 2 items to the Trash");
+    assert_has(&text, "0 of 2 items");
+    assert_has(row(&text, "~/media"), "│  ▸ ");
+
+    gate.send(Ok(())).unwrap();
+    let text = pump_until(&mut app, "1 of 2 items");
+    assert_has(row(&text, "~/media"), "│  ok ");
+    assert_has(row(&text, "~/project"), "│  ▸ ");
+
+    gate.send(Ok(())).unwrap();
+    settle(&mut app);
+    assert_has(&screen(&mut app), "Moved 2 items to the Trash");
+}
+
+#[test]
+fn removal_shows_a_failed_item() {
+    let f = Fixture::standard();
+    let (gate, mut app) = removing_two(&f);
+
+    gate.send(Err(io::Error::other("no"))).unwrap();
+    let text = pump_until(&mut app, "1 of 2 items");
+    assert_has(row(&text, "~/media"), "│  !! ");
+    assert_has(&text, "1 failed");
+
+    gate.send(Ok(())).unwrap();
+    settle(&mut app);
+}
+
+#[test]
+fn a_long_removal_list_follows_the_current_item() {
+    let f = Fixture::new();
+    for i in 0..40 {
+        f.file(&format!("many/f{i:02}"), 10, 1);
+    }
+    let (gate, remover) = Gate::new();
+    let mut app = f.app(remover);
+    settle(&mut app);
+    select(&mut app, "many");
+    press(&mut app, KeyCode::Right);
+    for _ in 0..40 {
+        key(&mut app, ' ');
+    }
+    key(&mut app, 'x');
+    press(&mut app, KeyCode::Enter);
+
+    for _ in 0..20 {
+        gate.send(Ok(())).unwrap();
+    }
+    let text = pump_until(&mut app, "20 of 40 items");
+    println!("{text}");
+    assert_has(row(&text, "~/many/f20"), "│  ▸ ");
+    assert_has(&text, " above");
+    assert_has(&text, " more");
+
+    for _ in 0..20 {
+        gate.send(Ok(())).unwrap();
+    }
+    settle(&mut app);
+    assert_has(&screen(&mut app), "Moved 40 items to the Trash");
+}
+
+#[test]
+fn a_large_folder_is_deleted_in_parts() {
+    let f = Fixture::new();
+    for dir in ["a", "b"] {
+        for i in 0..600 {
+            f.file(&format!("big/{dir}/f{i}"), 1, 1);
+        }
+    }
+    let remover = Arc::new(Recording::default());
+    let mut app = f.app(remover.clone());
+    settle(&mut app);
+    select(&mut app, "big");
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    key(&mut app, 'D');
+    for c in "delete".chars() {
+        key(&mut app, c);
+    }
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+
+    let mut calls = remover.deleted.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.pop(), Some(f.home.join("big")));
+    calls.sort();
+    assert_eq!(calls, [f.home.join("big/a"), f.home.join("big/b")]);
 }

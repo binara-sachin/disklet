@@ -15,6 +15,24 @@ pub enum Method {
     Permanent,
 }
 
+/// A folder inside an item that is deleted on its own, so that progress shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// Path under the item's path.
+    pub path: PathBuf,
+    /// Size in bytes.
+    pub size: u64,
+}
+
+/// What [`execute`] reports while it runs.
+#[derive(Debug, Clone, Copy)]
+pub enum Progress<'a> {
+    /// This many bytes of the current item are gone.
+    Part(u64),
+    /// The current item is finished.
+    Item(&'a Outcome),
+}
+
 /// One file, folder or link to remove.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanItem {
@@ -28,6 +46,8 @@ pub struct PlanItem {
     pub size: u64,
     /// Number of files covered.
     pub files: u64,
+    /// Folders inside to delete first, one at a time. Only used by a permanent delete.
+    pub parts: Vec<Part>,
 }
 
 /// What to remove, and how.
@@ -287,21 +307,21 @@ impl Report {
     }
 }
 
-/// Runs the plan, calling `on_progress(done_so_far)` after each item.
+/// Runs the plan, calling `on_progress` as parts and items finish.
 pub fn execute(
     plan: &Plan,
     ctx: &SafetyContext,
     remover: &dyn Remover,
-    on_progress: &mut dyn FnMut(usize),
+    on_progress: &mut dyn FnMut(Progress),
 ) -> Report {
     let mut results = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
-        let result = ItemResult {
+        let outcome = remove_one(item, plan, ctx, remover, on_progress);
+        on_progress(Progress::Item(&outcome));
+        results.push(ItemResult {
             item: item.clone(),
-            outcome: remove_one(item, plan, ctx, remover),
-        };
-        results.push(result);
-        on_progress(results.len());
+            outcome,
+        });
     }
     Report {
         results,
@@ -310,8 +330,14 @@ pub fn execute(
     }
 }
 
-/// The only place a [`Remover`] is called.
-fn remove_one(item: &PlanItem, plan: &Plan, ctx: &SafetyContext, remover: &dyn Remover) -> Outcome {
+/// A [`Remover`] is called only here and in [`delete_in_parts`].
+fn remove_one(
+    item: &PlanItem,
+    plan: &Plan,
+    ctx: &SafetyContext,
+    remover: &dyn Remover,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Outcome {
     let path = item.path.as_path();
     if let Err(refusal) = ctx.check(path) {
         return Outcome::Refused(refusal);
@@ -326,7 +352,7 @@ fn remove_one(item: &PlanItem, plan: &Plan, ctx: &SafetyContext, remover: &dyn R
     }
     let removed = match plan.method {
         Method::Trash => remover.trash(path),
-        Method::Permanent => remover.delete_permanently(path),
+        Method::Permanent => delete_in_parts(item, ctx, remover, on_progress),
     };
     match removed {
         Ok(()) => Outcome::Removed,
@@ -337,6 +363,38 @@ fn remove_one(item: &PlanItem, plan: &Plan, ctx: &SafetyContext, remover: &dyn R
         }
         Err(error) => Outcome::Failed(error.to_string()),
     }
+}
+
+/// Deletes the parts of an item one by one, then the item with all that is left in it.
+fn delete_in_parts(
+    item: &PlanItem,
+    ctx: &SafetyContext,
+    remover: &dyn Remover,
+    on_progress: &mut dyn FnMut(Progress),
+) -> io::Result<()> {
+    let refused = |refusal: Refusal| io::Error::other(refusal.to_string());
+    let mut gone = 0u64;
+    for part in &item.parts {
+        match ctx.check_part(&item.path, &part.path) {
+            Ok(()) => {}
+            Err(Refusal::Missing) => continue,
+            // Left to the single call below, which never follows a link inside the item.
+            Err(Refusal::SharedFolder | Refusal::EscapesViaSymlink) => break,
+            Err(refusal) => return Err(refused(refusal)),
+        }
+        // A part that is no longer a folder is also left to the call below.
+        if !part.path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        remover.delete_permanently(&part.path)?;
+        gone = gone.saturating_add(part.size);
+        on_progress(Progress::Part(gone));
+    }
+    // The parts can take minutes, so the check made before them is out of date.
+    if !item.parts.is_empty() {
+        ctx.check(&item.path).map_err(refused)?;
+    }
+    remover.delete_permanently(&item.path)
 }
 
 #[cfg(test)]
@@ -350,6 +408,7 @@ mod tests {
             path: PathBuf::from(path),
             size,
             files: 1,
+            parts: Vec::new(),
         }
     }
 
@@ -420,6 +479,7 @@ mod tests {
             path: path.clone(),
             size: 1,
             files: 1,
+            parts: Vec::new(),
         };
         let plan = Plan::new(vec![item], Method::Permanent, false);
         let report = execute(&plan, &ctx, &SystemRemover, &mut |_| {});
@@ -465,6 +525,7 @@ mod tests {
             path: path.clone(),
             size: 1,
             files: 1,
+            parts: Vec::new(),
         };
         let plan = Plan::new(vec![item], Method::Trash, false);
         let report = execute(&plan, &ctx, &NoTrashHere, &mut |_| {});
@@ -504,12 +565,17 @@ mod tests {
                 path,
                 size: 1,
                 files: 1,
+                parts: Vec::new(),
             }
         });
         let plan = Plan::new(items.to_vec(), Method::Trash, false);
-        let mut progress = Vec::new();
-        let report = execute(&plan, &ctx, &Failing, &mut |done| progress.push(done));
-        assert_eq!(progress, [1, 2]);
+        let mut finished = 0;
+        let report = execute(&plan, &ctx, &Failing, &mut |progress| {
+            if matches!(progress, Progress::Item(_)) {
+                finished += 1;
+            }
+        });
+        assert_eq!(finished, 2);
         assert_eq!(report.failed_count(), 2);
         assert_eq!(report.freed_bytes(), 0);
         assert_eq!(

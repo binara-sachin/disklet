@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::classify::{Category, Classifier, ClassifyConfig};
-use crate::delete::{self, Method, Outcome, Plan, PlanItem, Remover, Report};
+use crate::delete::{self, Method, Outcome, Part, Plan, PlanItem, Progress, Remover, Report};
 use crate::dupes::{self, DupeEvent, Group};
 use crate::fmt::{display_name, items_text, strip_verbatim};
 use crate::model::{NodeId, Tree};
@@ -20,6 +20,12 @@ use crate::scan::{unix_secs, EntryKind, ScanEvent, ScanOptions, Scanner};
 
 /// How often the rows are re-sorted while results stream in.
 const REBUILD_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A folder with more files than this is deleted in parts.
+const SPLIT_FILES: u64 = 1_000;
+
+/// Folders with fewer files than this are not worth a step of their own.
+const PART_MIN_FILES: u64 = 10;
 
 /// Settings of an [`App`].
 pub struct AppConfig {
@@ -169,8 +175,67 @@ pub(crate) enum Dupes {
 }
 
 pub(crate) enum Removal {
-    Progress(usize),
+    Part(u64),
+    Item(Outcome),
     Finished(Report),
+}
+
+/// A removal in progress.
+pub(crate) struct Removing {
+    /// What is being removed.
+    pub plan: Plan,
+    /// What happened to the items finished so far, in plan order.
+    pub outcomes: Vec<Outcome>,
+    /// Bytes of the current item already gone.
+    pub part: u64,
+    pub started: Instant,
+    /// Whole seconds since the start, as last shown.
+    pub seconds: u64,
+}
+
+impl Removing {
+    /// Items that were refused or failed so far.
+    pub fn failed(&self) -> usize {
+        self.outcomes.iter().filter(|o| has_failed(o)).count()
+    }
+
+    /// Bytes gone so far, and bytes that will be gone at the end. Items that failed count
+    /// in neither.
+    pub fn bytes(&self) -> (u64, u64) {
+        let (mut done, mut total) = (0u64, 0u64);
+        for (i, item) in self.plan.items.iter().enumerate() {
+            match self.outcomes.get(i) {
+                Some(outcome) if has_failed(outcome) => {}
+                Some(_) => {
+                    done = done.saturating_add(item.size);
+                    total = total.saturating_add(item.size);
+                }
+                None => total = total.saturating_add(item.size),
+            }
+        }
+        if let Some(item) = self.plan.items.get(self.outcomes.len()) {
+            done = done.saturating_add(self.part.min(item.size));
+        }
+        (done, total)
+    }
+
+    /// How far along the removal is, from 0 to 1.
+    pub fn fraction(&self) -> f64 {
+        let (finished, items) = (self.outcomes.len(), self.plan.items.len());
+        if finished == items {
+            return 1.0;
+        }
+        let (done, total) = self.bytes();
+        if total == 0 {
+            finished as f64 / items as f64
+        } else {
+            done as f64 / total as f64
+        }
+    }
+}
+
+fn has_failed(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Refused(_) | Outcome::Failed(_))
 }
 
 /// The review shown before removal.
@@ -203,11 +268,7 @@ pub(crate) enum Dialog {
     Confirm(Review),
     Removing {
         rx: Receiver<Removal>,
-        /// The items of the plan.
-        ids: Vec<NodeId>,
-        done: usize,
-        total: usize,
-        dry_run: bool,
+        state: Removing,
     },
     Result(Report),
 }
@@ -495,29 +556,42 @@ impl App {
     }
 
     fn pump_removal(&mut self) -> bool {
-        let Some(Dialog::Removing { rx, done, .. }) = &mut self.dialog else {
+        let Some(Dialog::Removing { rx, state }) = &mut self.dialog else {
             return false;
         };
         let mut changed = false;
         let report = loop {
             match rx.try_recv() {
-                Ok(Removal::Progress(n)) => {
-                    *done = n;
+                Ok(Removal::Part(bytes)) => {
+                    state.part = bytes;
+                    changed = true;
+                }
+                Ok(Removal::Item(outcome)) => {
+                    state.outcomes.push(outcome);
+                    state.part = 0;
                     changed = true;
                 }
                 Ok(Removal::Finished(report)) => break Some(report),
-                Err(TryRecvError::Empty) => return changed,
+                Err(TryRecvError::Empty) => {
+                    // The clock on screen ticks even while nothing else happens.
+                    let seconds = state.started.elapsed().as_secs();
+                    if seconds != state.seconds {
+                        state.seconds = seconds;
+                        return true;
+                    }
+                    return changed;
+                }
                 Err(TryRecvError::Disconnected) => break None,
             }
         };
-        let Some(Dialog::Removing { ids, dry_run, .. }) = self.dialog.take() else {
+        let Some(Dialog::Removing { state, .. }) = self.dialog.take() else {
             return true;
         };
         let Some(report) = report else {
             // Any of the items may be gone, in part or in full.
-            if !dry_run {
-                for id in ids {
-                    self.reconcile_failed(id);
+            if !state.plan.dry_run {
+                for item in &state.plan.items {
+                    self.reconcile_failed(NodeId(item.id));
                 }
                 self.after_removal();
             }
@@ -926,10 +1000,37 @@ impl App {
                     path: self.tree.path(id),
                     size: node.size,
                     files: node.files,
+                    parts: Vec::new(),
                 }
             })
             .collect();
         Plan::new(items, method, self.config.dry_run)
+    }
+
+    /// The folders inside `id` to delete one at a time, so that a large item shows progress.
+    fn parts(&self, id: NodeId) -> Vec<Part> {
+        let mut parts = Vec::new();
+        let mut open = vec![id];
+        while let Some(dir) = open.pop() {
+            if self.tree.node(dir).files <= SPLIT_FILES {
+                continue;
+            }
+            for &child in &self.tree.node(dir).children {
+                let node = self.tree.node(child);
+                if node.removed || node.kind != EntryKind::Dir || node.files < PART_MIN_FILES {
+                    continue;
+                }
+                if node.files > SPLIT_FILES {
+                    open.push(child);
+                } else {
+                    parts.push(Part {
+                        path: self.tree.path(child),
+                        size: node.size,
+                    });
+                }
+            }
+        }
+        parts
     }
 
     /// Brings an open review up to date with a tree that is still being read.
@@ -1083,14 +1184,25 @@ impl App {
         let remover = Arc::clone(&self.config.remover);
         self.dialog = Some(Dialog::Removing {
             rx,
-            ids: plan.items.iter().map(|item| NodeId(item.id)).collect(),
-            done: 0,
-            total: plan.items.len(),
-            dry_run: plan.dry_run,
+            state: Removing {
+                plan: plan.clone(),
+                outcomes: Vec::new(),
+                part: 0,
+                started: Instant::now(),
+                seconds: 0,
+            },
         });
+        if method == Method::Permanent && !plan.dry_run {
+            for item in &mut plan.items {
+                item.parts = self.parts(NodeId(item.id));
+            }
+        }
         std::thread::spawn(move || {
-            let report = delete::execute(&plan, &safety, &*remover, &mut |done| {
-                let _ = tx.send(Removal::Progress(done));
+            let report = delete::execute(&plan, &safety, &*remover, &mut |progress| {
+                let _ = tx.send(match progress {
+                    Progress::Part(bytes) => Removal::Part(bytes),
+                    Progress::Item(outcome) => Removal::Item(outcome.clone()),
+                });
             });
             let _ = tx.send(Removal::Finished(report));
         });

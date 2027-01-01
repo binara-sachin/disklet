@@ -423,6 +423,37 @@ impl SafetyContext {
     ///
     /// `path` itself may be a symlink: removing it removes the link only.
     pub fn check(&self, path: &Path) -> Result<(), Refusal> {
+        let (real_parent, real) = self.resolve(path)?;
+        if self.allow_shared_folders {
+            return Ok(());
+        }
+        check_shared_folders(&real_parent, &real)
+    }
+
+    /// The test for `part`, a folder inside `item`, before it is deleted on its own.
+    ///
+    /// Stricter than [`SafetyContext::check`]: nothing from `item` down to `part` may have
+    /// become a link, and folders others can write to are refused even if allowed for items.
+    pub fn check_part(&self, item: &Path, part: &Path) -> Result<(), Refusal> {
+        let inside = part.strip_prefix(item).map_err(|_| Refusal::OutsideRoot)?;
+        let (real_parent, real) = self.resolve(part)?;
+        let (Some(parent), Some(name)) = (item.parent(), item.file_name()) else {
+            return Err(Refusal::OutsideRoot);
+        };
+        // The item's own name is not resolved, so an item that is now a link does not match.
+        let real_item = parent
+            .canonicalize()
+            .map_err(|_| Refusal::EscapesViaSymlink)?
+            .join(name);
+        if real != real_item.join(inside) {
+            return Err(Refusal::EscapesViaSymlink);
+        }
+        check_shared_folders(&real_parent, &real)
+    }
+
+    /// Every test but the one for shared folders. Returns the canonical parent of
+    /// `path`, and `path` under it.
+    fn resolve(&self, path: &Path) -> Result<(PathBuf, PathBuf), Refusal> {
         self.is_markable(path)?;
         if path.symlink_metadata().is_err() {
             return Err(Refusal::Missing);
@@ -443,10 +474,7 @@ impl SafetyContext {
         }
         self.protected(&real)?;
         check_mount_point(&real_parent, &real)?;
-        if self.allow_shared_folders {
-            return Ok(());
-        }
-        check_shared_folders(&real_parent, &real)
+        Ok((real_parent, real))
     }
 }
 
@@ -752,6 +780,36 @@ mod tests {
         assert_eq!(allowed, Ok(()));
         assert_eq!(open, Err(Refusal::SharedFolder));
         assert_eq!(sticky, Ok(()));
+    }
+
+    #[test]
+    fn parts_are_real_folders_inside_the_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = SafetyContext::new(tmp.path(), None).unwrap();
+        let item = ctx.root().join("item");
+        let part = item.join("a/b");
+        std::fs::create_dir_all(&part).unwrap();
+        let other = ctx.root().join("other");
+        std::fs::create_dir(&other).unwrap();
+
+        assert_eq!(ctx.check_part(&item, &part), Ok(()));
+        assert_eq!(ctx.check_part(&item, &other), Err(Refusal::OutsideRoot));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_part_of_an_item_that_became_a_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = SafetyContext::new(tmp.path(), None).unwrap();
+        let other = ctx.root().join("other");
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        let item = ctx.root().join("item");
+        std::os::unix::fs::symlink(&other, &item).unwrap();
+
+        assert_eq!(
+            ctx.check_part(&item, &item.join("sub")),
+            Err(Refusal::EscapesViaSymlink)
+        );
     }
 
     #[test]

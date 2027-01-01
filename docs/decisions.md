@@ -84,6 +84,12 @@ The group row already shows the file name, so each copy shows the folder it is i
 
 Other keys are ignored during removal. Ctrl-C is kept as an emergency stop, which can leave a removal partly done.
 
+## Large folders are deleted in parts
+
+A permanent delete of a large folder was one call, so the progress box could not move until it ended. A folder with more than 1,000 files is now deleted one subfolder at a time, going by the scanned tree, and then as a whole for what is left.
+
+Each subfolder gets its own check first. It is stricter than the one for items: nothing between the item and the subfolder may have become a link, and folders other users can write to are refused even with `--allow-shared-folders`. When either happens, the rest goes in one call as before, because that call does not follow links inside the item. The item is checked again before that last call. A folder whose files all sit directly in it still shows no percentage.
+
 ## Hidden `--render-once` and `--keys` flags
 
 They run the real app without a terminal, replay keys, and print one frame as text. The end-to-end tests and the README screenshots use them. They go through the same safety checks as the interactive app.
