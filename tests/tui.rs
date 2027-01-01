@@ -61,6 +61,7 @@ impl Fixture {
             },
             scan: ScanOptions::default(),
             dry_run: false,
+            allow_shared_folders: false,
             remover,
         })
         .unwrap()
@@ -196,7 +197,8 @@ fn narrow_and_too_small_layouts() {
     assert!(!text.contains("┌─ View"), "{text}");
     assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
     let text = screen_at(&mut app, 60, 20);
-    assert_has(&text, "Disklet needs at least 80 × 24 (now 60 × 20)");
+    assert_has(&text, "Disklet needs at least 80 × 24");
+    assert_has(&text, "(now 60 × 20)");
     assert!(!text.contains("Folders"), "{text}");
 }
 
@@ -438,7 +440,8 @@ fn duplicates_are_grouped_and_copies_listed() {
     settle(&mut app);
     let text = screen(&mut app);
     assert_has(&text, "copy.bin  ×3");
-    assert_eq!(text.matches("[ ] copy.bin").count(), 1, "{text}");
+    // No copy is marked, so the group has no box.
+    assert!(!text.contains("[ ] copy.bin"), "{text}");
     assert!(!text.contains("other.bin  ×"), "{text}");
     key(&mut app, ' ');
     assert_has(
@@ -857,7 +860,7 @@ fn help_keeps_keys_apart_from_descriptions() {
         "↑ ↓   k j  Move in the column",
         "tab        Next view",
         "Cancel, nothing is removed",
-        "-          protected or unknown",
+        "-          Protected or unknown",
         "contents: can't be marked",
         "Quit, nothing is removed",
     ] {
@@ -921,4 +924,100 @@ fn the_review_list_scrolls() {
     let text = screen(&mut app);
     assert_has(&text, "~/file00.bin");
     assert_has(&text, "↑↓ scroll");
+}
+
+#[test]
+fn items_directly_under_the_root_are_named_alone() {
+    let f = Fixture::new();
+    f.file("huge.bin", 200_000, 1);
+    let mut app = f.scanned();
+    key(&mut app, '2');
+    assert_has(&screen(&mut app), "[ ] huge.bin");
+    assert_has(&crumbs(&mut app), "Large files ▸ huge.bin");
+    key(&mut app, ' ');
+    key(&mut app, '7');
+    assert_has(&screen(&mut app), "[x] huge.bin");
+    assert_has(&crumbs(&mut app), "Marked ▸ huge.bin");
+}
+
+#[test]
+fn a_group_row_shows_a_box_only_once_a_copy_is_marked() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    let mut app = opened_group(&f);
+    press(&mut app, KeyCode::Left);
+    let text = screen(&mut app);
+    assert_has(&text, "    copy.bin  ×2");
+    assert!(!text.contains("] copy.bin  ×2"), "{text}");
+    press(&mut app, KeyCode::Right);
+    key(&mut app, ' ');
+    press(&mut app, KeyCode::Left);
+    assert_has(&screen(&mut app), "[x] copy.bin  ×2");
+}
+
+#[test]
+fn rescanning_unmarks_duplicates_that_must_be_compared_again() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    f.file("c/other.bin", 1_000, 8);
+    let mut app = opened_group(&f);
+    key(&mut app, ' ');
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "All copies of copy.bin are marked");
+    key(&mut app, '1');
+    select(&mut app, "c");
+    key(&mut app, 'r');
+    assert_has(
+        &status(&mut app),
+        "Rescanning c; 2 marked duplicates were unmarked because duplicates must be",
+    );
+    settle(&mut app);
+    key(&mut app, 'x');
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_review_shows_refused_items_and_lost_copies_together() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    f.file("open/item.bin", 5_000, 8);
+    let open = f.home.join("open");
+    let chmod =
+        |mode| std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+    chmod(0o777);
+    let mut app = opened_group(&f);
+    key(&mut app, ' ');
+    key(&mut app, ' ');
+    key(&mut app, '1');
+    select(&mut app, "open");
+    press(&mut app, KeyCode::Right);
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    let text = screen(&mut app);
+    chmod(0o755);
+    let tree = app.tree();
+    let copies: u64 = tree
+        .node(tree.root())
+        .children
+        .iter()
+        .map(|&id| tree.node(id))
+        .filter(|node| &*node.name != "open")
+        .map(|node| node.size)
+        .sum();
+    assert_has(&text, "1 item can't be removed and will be skipped");
+    assert_has(&text, "All copies of copy.bin are marked.");
+    assert_has(&text, " - ");
+    assert!(!text.contains("none protected"), "{text}");
+    // Only the two copies are counted.
+    assert_has(&text, &format!("{}   will be freed", human_size(copies)));
+    assert_has(&text, "2 files");
 }

@@ -1,6 +1,6 @@
 [package]
 name = "disklet"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 description = "A fast terminal disk-space cleaner"
@@ -26,6 +26,7 @@ unicode-width = "0.2.0"
 libc = "0.2"
 
 [profile.release]
+# A panic on any thread ends the process, after the terminal is restored.
 panic = "abort"
 lto = "thin"
 codegen-units = 1

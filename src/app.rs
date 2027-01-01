@@ -15,7 +15,7 @@ use crate::delete::{self, Method, Outcome, Plan, PlanItem, Remover, Report};
 use crate::dupes::{self, DupeEvent, Group};
 use crate::fmt::{display_name, items_text, strip_verbatim};
 use crate::model::{NodeId, Tree};
-use crate::safety::{Refusal, SafetyContext};
+use crate::safety::{self, Refusal, SafetyContext};
 use crate::scan::{unix_secs, EntryKind, ScanEvent, ScanOptions, Scanner};
 
 /// How often the rows are re-sorted while results stream in.
@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub scan: ScanOptions,
     /// Start with dry run on.
     pub dry_run: bool,
+    /// Remove items even from folders other users can write to.
+    pub allow_shared_folders: bool,
     /// Performs removals.
     pub remover: Arc<dyn Remover>,
 }
@@ -109,13 +111,10 @@ impl Key {
     }
 }
 
-/// The safety rule's reason for the home folders whose contents can still be removed.
-const STANDARD_FOLDER: &str = "a standard folder in your home";
-
 /// What to do about a refused folder, when there is a way around it.
 pub(crate) fn open_hint(refusal: &Refusal) -> &'static str {
     match refusal {
-        Refusal::Protected(STANDARD_FOLDER) => " Open it to mark items inside.",
+        Refusal::Protected(safety::STANDARD) => " Open it to mark items inside.",
         _ => "",
     }
 }
@@ -127,9 +126,9 @@ fn refusal_message(name: &str, refusal: &Refusal) -> String {
     };
     // Some reasons need a word to read as part of the sentence.
     let phrase = match *reason {
-        "system folder" => "it is a system folder".to_string(),
-        "filesystem root" => "it is the filesystem root".to_string(),
-        "contains your home folder" => format!("it {reason}"),
+        safety::SYSTEM => "it is a system folder".to_string(),
+        safety::FILESYSTEM_ROOT => "it is the filesystem root".to_string(),
+        safety::HOLDS_HOME => format!("it {reason}"),
         _ => format!("it is {reason}"),
     };
     format!("Can't mark {name}: {phrase}.{}", open_hint(refusal))
@@ -178,8 +177,8 @@ pub(crate) enum Removal {
 pub(crate) struct Review {
     pub permanent: bool,
     pub typed: String,
-    /// Items that failed the safety check when the dialog opened.
-    pub refused: usize,
+    /// Ids of the plan items that fail the safety check.
+    pub refused: HashSet<u32>,
     /// What will be removed.
     pub plan: Plan,
     /// First item listed.
@@ -294,7 +293,8 @@ fn reveal(path: &Path) {
 impl App {
     /// Sets up the state and starts scanning the root.
     pub fn new(config: AppConfig) -> std::io::Result<App> {
-        let safety = SafetyContext::new(&config.root, config.home.clone())?;
+        let safety = SafetyContext::new(&config.root, config.home.clone())?
+            .allow_shared_folders(config.allow_shared_folders);
         let (scanner, events) = Scanner::new(config.scan);
         let root = safety.root().to_path_buf();
         let key = scanner.start(root.clone());
@@ -518,12 +518,13 @@ impl App {
                 }
                 self.after_removal();
             }
+            // Reachable only in builds that unwind; release builds abort on a panic.
             self.message = Some("Removal stopped unexpectedly".into());
             return true;
         };
         if !report.dry_run {
             for result in &report.results {
-                let id = NodeId(result.id);
+                let id = NodeId(result.item.id);
                 match result.outcome {
                     Outcome::Removed | Outcome::Refused(Refusal::Missing) => {
                         self.scanner.forget(&result.item.path);
@@ -598,8 +599,11 @@ impl App {
             groups
                 .iter()
                 .enumerate()
-                .map(|(i, g)| g.file_len * (self.copies(i).len() as u64).saturating_sub(1))
-                .sum(),
+                .map(|(i, g)| {
+                    g.file_len
+                        .saturating_mul((self.copies(i).len() as u64).saturating_sub(1))
+                })
+                .fold(0u64, |a, b| a.saturating_add(b)),
         )
     }
 
@@ -660,7 +664,7 @@ impl App {
         })
     }
 
-    fn is_marked(&self, id: NodeId) -> bool {
+    pub(crate) fn is_marked(&self, id: NodeId) -> bool {
         self.marks.contains(&id) || self.marked_ancestor(id).is_some()
     }
 
@@ -677,7 +681,10 @@ impl App {
     }
 
     pub(crate) fn marked_size(&self) -> u64 {
-        self.marks.iter().map(|&id| self.tree.node(id).size).sum()
+        self.marks
+            .iter()
+            .map(|&id| self.tree.node(id).size)
+            .fold(0u64, |a, b| a.saturating_add(b))
     }
 
     pub(crate) fn last_used(&self, id: NodeId) -> i64 {
@@ -685,13 +692,16 @@ impl App {
         node.mtime.max(node.atime)
     }
 
-    /// The label of an item outside its folder: `parent/name`.
+    /// The label of an item outside its folder: `parent/name`, or just the name
+    /// directly under the root.
     fn item_label(&self, id: NodeId) -> String {
         let node = self.tree.node(id);
         let name = display_name(&node.name);
         match node.parent {
-            Some(parent) => format!("{}/{name}", display_name(&self.tree.node(parent).name)),
-            None => name,
+            Some(parent) if parent != self.tree.root() => {
+                format!("{}/{name}", display_name(&self.tree.node(parent).name))
+            }
+            _ => name,
         }
     }
 
@@ -752,7 +762,7 @@ impl App {
                 (copies.len() > 1).then(|| Row {
                     key: Key::Group(i),
                     label: format!("{}  ×{}", self.group_name(&copies), copies.len()),
-                    size: group.file_len * (copies.len() as u64 - 1),
+                    size: group.file_len.saturating_mul(copies.len() as u64 - 1),
                 })
             })
             .collect()
@@ -929,9 +939,20 @@ impl App {
             return;
         }
         let plan = self.plan(Method::Trash);
+        let refused = self.refused_in(&plan);
         if let Some(Dialog::Confirm(review)) = &mut self.dialog {
             review.plan = plan;
+            review.refused = refused;
         }
+    }
+
+    /// Ids of the plan items that the safety check refuses now.
+    fn refused_in(&self, plan: &Plan) -> HashSet<u32> {
+        plan.items
+            .iter()
+            .filter(|item| self.safety.check(&item.path).is_err())
+            .map(|item| item.id)
+            .collect()
     }
 
     /// Marked items whose size is not final yet; removal waits for them.
@@ -1026,11 +1047,7 @@ impl App {
             return;
         }
         let plan = self.plan(Method::Trash);
-        let refused = plan
-            .items
-            .iter()
-            .filter(|item| self.safety.check(&item.path).is_err())
-            .count();
+        let refused = self.refused_in(&plan);
         self.dialog = Some(Dialog::Confirm(Review {
             permanent: false,
             typed: String::new(),
@@ -1115,17 +1132,47 @@ impl App {
             .copied()
             .filter(|&m| self.is_inside(m, id))
             .collect();
-        if !inside.is_empty() {
-            let name = display_name(&self.tree.node(id).name);
-            let were = if inside.len() == 1 {
-                "1 marked item inside it was".to_string()
-            } else {
-                format!("{} marked items inside it were", inside.len())
-            };
-            self.message = Some(format!("Rescanning {name}; {were} unmarked"));
-        }
+        let inside_count = inside.len();
         for mark in inside {
             self.marks.remove(&mark);
+        }
+        // Duplicates are compared again, so marks on copies lose their protection.
+        let copies: Vec<NodeId> = match &self.dupes {
+            Dupes::Done(groups) => groups
+                .iter()
+                .flat_map(|group| group.ids.iter().copied())
+                .filter(|copy| self.marks.contains(copy))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for copy in &copies {
+            self.marks.remove(copy);
+        }
+        let mut unmarked = Vec::new();
+        match inside_count {
+            0 => {}
+            1 => unmarked.push("1 marked item inside it was unmarked".to_string()),
+            n => unmarked.push(format!("{n} marked items inside it were unmarked")),
+        }
+        match copies.len() {
+            0 => {}
+            n => {
+                let were = if n == 1 {
+                    "duplicate was"
+                } else {
+                    "duplicates were"
+                };
+                unmarked.push(format!(
+                    "{n} marked {were} unmarked because duplicates must be compared again"
+                ));
+            }
+        }
+        let name = display_name(&self.tree.node(id).name);
+        if !unmarked.is_empty() {
+            self.message = Some(format!("Rescanning {name}; {}", unmarked.join("; ")));
+        } else if self.message.is_none() {
+            // A queued rescan leaves an earlier message in place.
+            self.message = Some(format!("Rescanning {name}…"));
         }
         let key = self.scanner.start(self.tree.path(id));
         self.tree.reset_subtree(id, key);

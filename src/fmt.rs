@@ -14,7 +14,13 @@ pub fn display_name(name: &OsStr) -> String {
             '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}' => '?',
+            | '\u{FEFF}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}' => '?',
             c if c.is_control() => '?',
             c => c,
         })
@@ -311,6 +317,21 @@ mod tests {
     fn names_are_made_safe() {
         let name = OsStr::new("a\u{1b}b\nc\u{202E}d\u{9b}e");
         assert_eq!(display_name(name), "a?b?c?d?e");
+        for hidden in [
+            '\u{061C}',
+            '\u{180E}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{E0000}',
+            '\u{E007F}',
+        ] {
+            let name = format!("a{hidden}b");
+            assert_eq!(display_name(OsStr::new(&name)), "a?b", "{hidden:?}");
+        }
         assert_eq!(display_path(Path::new("x/\u{202E}y")), "x/?y");
         assert_eq!(items_text(1), "1 item");
     }

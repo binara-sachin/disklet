@@ -260,22 +260,43 @@ fn is_dir(app: &App, id: NodeId) -> bool {
     app.tree.node(id).kind == EntryKind::Dir
 }
 
-/// The visible rows' labels, cut to `width` so that two rows stay distinct.
-fn row_labels(app: &App, width: usize) -> Vec<String> {
-    let rows = || app.rows.iter().skip(app.offset).take(app.page);
-    let cut: Vec<String> = rows()
-        .map(|r| truncate_keep_leaf(&r.label, width))
+/// `labels` cut to `width`. The copies of a duplicate keep the start of their
+/// folder; other rows do so only where two would otherwise look the same.
+fn cut_labels(labels: &[&str], width: usize, copies: bool) -> Vec<String> {
+    if copies {
+        return labels
+            .iter()
+            .map(|label| truncate_keep_parent_start(label, width))
+            .collect();
+    }
+    let cut: Vec<String> = labels
+        .iter()
+        .map(|label| truncate_keep_leaf(label, width))
         .collect();
-    rows()
+    labels
+        .iter()
         .zip(&cut)
-        .map(|(row, label)| {
-            if cut.iter().filter(|&other| other == label).count() > 1 {
-                truncate_keep_parent_start(&row.label, width)
+        .map(|(label, short)| {
+            if cut.iter().filter(|&other| other == short).count() > 1 {
+                truncate_keep_parent_start(label, width)
             } else {
-                label.clone()
+                short.clone()
             }
         })
         .collect()
+}
+
+/// The visible rows' labels, cut to `width`.
+fn row_labels(app: &App, width: usize) -> Vec<String> {
+    let labels: Vec<&str> = app
+        .rows
+        .iter()
+        .skip(app.offset)
+        .take(app.page)
+        .map(|r| r.label.as_str())
+        .collect();
+    let copies = matches!(app.stack.last(), Some(Key::Group(_)));
+    cut_labels(&labels, width, copies)
 }
 
 fn list(buf: &mut Buffer, app: &App, rect: Rect) {
@@ -290,7 +311,16 @@ fn list(buf: &mut Buffer, app: &App, rect: Rect) {
                 let (size, growing) = size_cells(app, id, row.size);
                 (mark_of(app, id), size, growing, is_dir(app, id))
             }
-            Key::Group(_) => (Mark::None, pad_left(&human_size(row.size), 8), " ", true),
+            Key::Group(g) => {
+                let marked = app.copies(g).iter().any(|&id| app.is_marked(id));
+                let mark = if marked { Mark::Inherited } else { Mark::None };
+                (mark, pad_left(&human_size(row.size), 8), " ", true)
+            }
+        };
+        // A group cannot be marked itself, so it has a box only once a copy is.
+        let marker = match (row.key, mark) {
+            (Key::Group(_), Mark::None) => "   ",
+            _ => mark.marker(),
         };
         let (mut marker_style, mut name_style) = mark.styles();
         let mut size_style = if mark == Mark::Protected {
@@ -320,7 +350,7 @@ fn list(buf: &mut Buffer, app: &App, rect: Rect) {
             y,
             rect.width,
             &[
-                (mark.marker(), marker_style),
+                (marker, marker_style),
                 (" ", name_style),
                 (&name, name_style),
                 (&size, size_style),
@@ -406,7 +436,7 @@ fn kind_lines(app: &App, id: NodeId) -> Vec<String> {
         return lines;
     }
     if node.kind == EntryKind::Symlink {
-        lines.push("Symbolic link; its target is kept".to_string());
+        lines.push("Symbolic link; target is kept".to_string());
     }
     let listed = |category| app.tree.items(category).contains(&id);
     if node.kind == EntryKind::File && listed(Category::LargeFiles) {
@@ -529,14 +559,25 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
         Key::Group(g) => app.copy_labels(g),
         Key::Node(_) => Vec::new(),
     };
-    for (line, &id) in children.iter().take(shown).enumerate() {
+    let labels: Vec<String> = children
+        .iter()
+        .take(shown)
+        .map(|&id| {
+            copy_labels
+                .iter()
+                .find(|(copy, _)| *copy == id)
+                .map_or_else(
+                    || display_name(&app.tree.node(id).name),
+                    |(_, label)| label.clone(),
+                )
+        })
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let labels = cut_labels(&labels, name_width, matches!(row.key, Key::Group(_)));
+    for (line, (&id, label)) in children.iter().zip(&labels).enumerate() {
         let mark = mark_of(app, id);
         let (marker_style, style) = mark.styles();
         let node = app.tree.node(id);
-        let label = copy_labels
-            .iter()
-            .find(|(copy, _)| *copy == id)
-            .map_or_else(|| display_name(&node.name), |(_, label)| label.clone());
         let (size, growing) = size_cells(app, id, node.size);
         let arrow = if node.kind == EntryKind::Dir {
             "▸"
@@ -552,10 +593,7 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
                 (" ", plain()),
                 (mark.marker(), marker_style),
                 (" ", style),
-                (
-                    &pad(&truncate_keep_leaf(&label, name_width), name_width),
-                    style,
-                ),
+                (&pad(label, name_width), style),
                 (&size, style),
                 (growing, style),
                 (arrow, fg(Color::Cyan)),
@@ -563,10 +601,10 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
         );
     }
     if shown < children.len() && space > 0 {
-        let rest: u64 = children[shown..]
+        let rest = children[shown..]
             .iter()
             .map(|&id| app.tree.node(id).size)
-            .sum();
+            .fold(0u64, |a, b| a.saturating_add(b));
         let more = format!("{} more", human_count((children.len() - shown) as u64));
         let line = format!(
             "     {}{}",

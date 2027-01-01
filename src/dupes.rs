@@ -151,11 +151,8 @@ struct Meter<'a> {
 
 impl Meter<'_> {
     fn add(&self, bytes: u64) {
-        let _ = self
-            .hashed
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |hashed| {
-                Some(hashed.saturating_add(bytes))
-            });
+        // Bytes actually read: this cannot come near `u64::MAX`.
+        self.hashed.fetch_add(bytes, Ordering::Relaxed);
         // A thread that finds the lock taken leaves the reporting to its holder.
         let Ok(mut last) = self.last.try_lock() else {
             return;

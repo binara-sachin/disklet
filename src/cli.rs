@@ -47,6 +47,10 @@ pub struct Args {
     #[arg(long)]
     pub cross_filesystems: bool,
 
+    /// Allow removing items in folders other users can write to
+    #[arg(long)]
+    pub allow_shared_folders: bool,
+
     /// Overrides the home directory used by cache and download rules
     #[arg(long, value_name = "DIR", hide = true)]
     pub home: Option<PathBuf>,

@@ -107,3 +107,39 @@ An independent review found that a mount point (not walked by default) and an un
 ## `build` beside `package.json` is not a build artifact
 
 In Electron and older webpack projects `build/` holds source resources. `build` now needs a Gradle or CMake file next to it. The `~/.m2/repository` rule was dropped because locally installed Maven artifacts cannot be downloaded again.
+
+## Review rounds after v0.1.0
+
+Independent UI/UX, code and security reviews ran twice after v0.1.0, each followed by fixes. The choices below came out of them.
+
+## Items in folders other users can write to are refused
+
+Between the final check and the removal, another user who can rename a folder on the path could swap it for a link to somewhere else. Rather than add a dependency for descriptor-based removal, and because the Trash has no such API at all, Disklet refuses the item when any folder from `/` down to its parent is owned by, or writable by, someone other than the user, root or a trusted group. Drives without permissions (FAT, exFAT, WSL mounts) trip the rule, so `--allow-shared-folders` turns it off.
+
+## On Linux the Trash is only used on the home volume
+
+The `trash` crate uses a `.Trash-<uid>` folder at the top of other volumes and trusts whatever it finds there, which another user can plant. Items on a volume other than the one holding the home Trash are refused for Trash and can be deleted permanently.
+
+## Every user's home gets the home rules
+
+`sudo` changes `HOME`, and a scan of `/Users` or `/home` reaches other people's folders. The standard-folder and credential rules apply to every folder directly under `/Users`, `/home` and `C:\Users`.
+
+## Scripted removal exists only in debug builds
+
+Release binaries always run `--render-once` as a dry run, whatever the environment says.
+
+## A rescan drops marks on duplicates
+
+A rescan invalidates the duplicate groups, and the checks that stop the last copy being removed depend on them. Marked copies are unmarked and the user is told.
+
+## Release builds abort on panic
+
+A panic on a worker thread would otherwise leave the interface drawing on a restored terminal. The terminal is restored first, then the process ends.
+
+## The three-column layout still starts at 100 columns
+
+A reviewer suggested 110 because names are tighter at 100 than at 99. The chosen design says 100, so it stays.
+
+## Not done: pinning actions by commit, build provenance, a faster allocator for musl builds
+
+Left for later; none affects what the program does to files.

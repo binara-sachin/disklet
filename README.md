@@ -22,8 +22,8 @@ Status: v0.1. macOS is the main target and Linux is supported. It builds and pas
 **Prebuilt binaries** for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64) are attached to each [release](https://github.com/binara-sachin/disklet/releases). Unpack the archive and put `disklet` somewhere on your `PATH`:
 
 ```bash
-tar -xzf disklet-v0.1.0-aarch64-apple-darwin.tar.gz
-sudo mv disklet-v0.1.0-aarch64-apple-darwin/disklet /usr/local/bin/
+tar -xzf disklet-v0.1.1-aarch64-apple-darwin.tar.gz
+sudo mv disklet-v0.1.1-aarch64-apple-darwin/disklet /usr/local/bin/
 ```
 
 **With Cargo** (Rust 1.88 or newer):
@@ -60,6 +60,7 @@ disklet --summary ~/src  # print totals and exit, no interface
 | `--old-download-days <DAYS>` | Age at which a download counts as old. Default 180. |
 | `--threads <N>` | Scanner threads. Default: one per core. |
 | `--cross-filesystems` | Walk into other mounted filesystems. Off by default. |
+| `--allow-shared-folders` | Allow removing items in folders other users can write to. Off by default. |
 
 ### The screen
 
@@ -107,6 +108,7 @@ Removing files is the dangerous part, so these rules are enforced in code and co
 - **Nothing is removed without a review.** The dialog lists each item with its size and file count, and the total that will be freed.
 - **Dry run.** With `--dry-run` or `n`, a `DRY RUN` badge is always on screen and confirming produces a report. The code that removes files is not reached.
 - **Symlinks are never followed.** The scanner lists a link as a link. Removing a link removes the link, never its target. An item whose real parent folder lies outside the scan root is refused.
+- **Shared folders are refused.** If a folder on the way to an item is owned by, or writable by, another user, the item is not removed, because that user could swap it for something else at the last moment. This also affects drives without permissions (FAT, exFAT) and WSL mounts; pass `--allow-shared-folders` there.
 - **Unknown contents cannot be marked.** A folder on another filesystem, or one Disklet could not read, cannot be marked, and neither can a folder that contains one.
 - **Protected paths cannot be marked.** System folders (`/System`, `/usr`, `/bin`, `/etc`, `/Library`, `C:\Windows`), your home folder and its standard folders (`Documents`, `Desktop`, `Downloads`, and so on; their contents can still be removed), credential stores (`~/.ssh`, `~/.gnupg`, keychains), cloud-synced folders (iCloud Drive, `~/Library/CloudStorage`), the scan root, and anything above your home folder.
 - **Checked twice.** Every item is checked when it is drawn and again, against the real filesystem, immediately before it is removed.

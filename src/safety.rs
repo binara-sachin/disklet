@@ -30,6 +30,8 @@ pub enum Refusal {
     SharedFolder,
     /// The item is no longer the kind of entry that was scanned.
     Changed,
+    /// There is no safe way to move the item to the Trash.
+    NoTrash,
 }
 
 impl std::fmt::Display for Refusal {
@@ -48,7 +50,12 @@ impl std::fmt::Display for Refusal {
             }
             Refusal::MountPoint => f.write_str("this folder is a mount point"),
             Refusal::SharedFolder => {
-                f.write_str("another user could change this path; not removed")
+                f.write_str(
+                    "another user could change this path; rerun with --allow-shared-folders to remove it",
+                )
+            }
+            Refusal::NoTrash => {
+                f.write_str("it cannot go to the Trash from here; use permanent delete (D)")
             }
             Refusal::Changed => f.write_str("it changed since the scan; rescan and try again"),
         }
@@ -57,10 +64,15 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-const SYSTEM: &str = "system folder";
+/// Reason given for system folders.
+pub const SYSTEM: &str = "system folder";
+/// Reason given for the root of a filesystem.
+pub const FILESYSTEM_ROOT: &str = "filesystem root";
 const HOME: &str = "your home folder";
-const HOLDS_HOME: &str = "contains your home folder";
-const STANDARD: &str = "a standard folder in your home";
+/// Reason given for the folders above the home folder.
+pub const HOLDS_HOME: &str = "contains your home folder";
+/// Reason given for home folders whose contents can still be removed.
+pub const STANDARD: &str = "a standard folder in your home";
 const SECRETS: &str = "keys and credentials";
 const SETTINGS: &str = "application settings";
 const CLOUD: &str = "cloud-synced documents";
@@ -296,7 +308,7 @@ fn user_home(path: &Parts) -> Option<Parts> {
 fn system_reason(path: &Parts) -> Option<&'static str> {
     let names = path.names.as_slice();
     if names.is_empty() {
-        return Some("filesystem root");
+        return Some(FILESYSTEM_ROOT);
     }
     let within = |rules: &[Rule]| rules.iter().any(|rule| names.starts_with(rule));
     let exactly = |rules: &[Rule]| rules.iter().any(|rule| names == rule.as_slice());
@@ -344,6 +356,7 @@ pub struct SafetyContext {
     root: PathBuf,
     /// The home folder as given and, if different, its canonical form.
     homes: Vec<PathBuf>,
+    allow_shared_folders: bool,
 }
 
 impl SafetyContext {
@@ -359,7 +372,17 @@ impl SafetyContext {
             }
             homes.push(home);
         }
-        Ok(SafetyContext { root, homes })
+        Ok(SafetyContext {
+            root,
+            homes,
+            allow_shared_folders: false,
+        })
+    }
+
+    /// Lets [`SafetyContext::check`] pass items in folders other users can write to.
+    pub fn allow_shared_folders(mut self, allow: bool) -> SafetyContext {
+        self.allow_shared_folders = allow;
+        self
     }
 
     /// The canonical scan root. Paths given to this context must be under it.
@@ -422,6 +445,9 @@ impl SafetyContext {
         }
         self.protected(&real)?;
         check_mount_point(&real_parent, &real)?;
+        if self.allow_shared_folders {
+            return Ok(());
+        }
         check_shared_folders(&real_parent, &real)
     }
 }
@@ -434,7 +460,11 @@ fn check_shared_folders(parent: &Path, item: &Path) -> Result<(), Refusal> {
 
     let stat = |p: &Path| p.symlink_metadata().map_err(|_| Refusal::Missing);
     let (euid, egid) = (effective_uid(), effective_gid());
-    let trusted = |uid: u32| uid == euid || uid == 0;
+    // Under sudo, the person who ran it is trusted too.
+    let sudo_uid = (euid == 0)
+        .then(|| std::env::var("SUDO_UID").ok()?.parse::<u32>().ok())
+        .flatten();
+    let trusted = |uid: u32| uid == euid || uid == 0 || Some(uid) == sudo_uid;
     let mut next = item;
     for dir in parent.ancestors() {
         let meta = stat(dir)?;
@@ -443,10 +473,12 @@ fn check_shared_folders(parent: &Path, item: &Path) -> Result<(), Refusal> {
         }
         let mode = meta.mode();
         // Members of these groups are trusted: root's group, the macOS admin group (its
-        // members can become root anyway), and our own group unless we are root.
+        // members can become root anyway), and, outside macOS, our own group unless we
+        // are root. The latter assumes user-private groups on Linux.
         let gid = meta.gid();
-        let trusted_group =
-            gid == 0 || (cfg!(target_os = "macos") && gid == 80) || (gid == egid && euid != 0);
+        let trusted_group = gid == 0
+            || (cfg!(target_os = "macos") && gid == 80)
+            || (gid == egid && euid != 0 && !cfg!(target_os = "macos"));
         let open = mode & 0o002 != 0 || (mode & 0o020 != 0 && !trusted_group);
         // In a sticky folder only an entry's owner (or the folder's) can replace it.
         if open && (mode & 0o1000 == 0 || !trusted(stat(next)?.uid())) {
@@ -715,9 +747,11 @@ mod tests {
         assert_eq!(ctx.check(&item), Ok(()));
         chmod(0o777);
         let open = ctx.check(&item);
+        let allowed = ctx.clone().allow_shared_folders(true).check(&item);
         chmod(0o1777);
         let sticky = ctx.check(&item);
         chmod(0o755);
+        assert_eq!(allowed, Ok(()));
         assert_eq!(open, Err(Refusal::SharedFolder));
         assert_eq!(sticky, Ok(()));
     }

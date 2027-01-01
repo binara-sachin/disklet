@@ -9,7 +9,8 @@ use crate::delete::{Method, Outcome, PlanItem, Report};
 use crate::fmt::{files_text, human_count, human_size, items_text, truncate_middle};
 
 use super::{
-    badge, bold, fg, pad, pad_left, plain, put, root_name, spans, tilde, width_of, wrap, Layout,
+    badge, bold, dim, fg, pad, pad_left, plain, put, root_name, spans, tilde, width_of, wrap,
+    Layout,
 };
 
 const WIDTH: u16 = 78;
@@ -36,12 +37,14 @@ fn boxed(buf: &mut Buffer, rect: Rect, title: &str, lines: &[Line], double: bool
     let bottom = rect.y + rect.height - 1;
     let space = " ".repeat(usize::from(inner));
     let rule = h.repeat(usize::from(inner));
-    // A wide character just left of the box would cover its border.
-    if rect.x > 0 {
-        for y in rect.y..=bottom {
-            if width_of(buf[(rect.x - 1, y)].symbol()) > 1 {
-                buf[(rect.x - 1, y)].set_symbol(" ");
-            }
+    // The cells beside the box are cleared, so that no column border doubles its own.
+    // That also stops a wide character on the left from covering it.
+    for y in rect.y..=bottom {
+        if rect.x > 0 {
+            buf[(rect.x - 1, y)].set_symbol(" ");
+        }
+        if right + 1 < buf.area.width {
+            buf[(right + 1, y)].set_symbol(" ");
         }
     }
     for y in rect.y + 1..bottom {
@@ -135,6 +138,22 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     // Margins, the size and the gap after it take the rest.
     let path_width = inner.saturating_sub(15 + files_width);
 
+    let refused = |item: &PlanItem| review.refused.contains(&item.id);
+    // What cannot be removed is left out of every sum.
+    let size_of = |items: &[PlanItem]| {
+        items
+            .iter()
+            .filter(|item| !refused(item))
+            .map(|item| item.size)
+            .fold(0u64, |a, b| a.saturating_add(b))
+    };
+    let total_files = plan
+        .items
+        .iter()
+        .filter(|item| !refused(item))
+        .map(|item| item.files)
+        .fold(0u64, |a, b| a.saturating_add(b));
+
     // Everything below the list of items.
     let mut tail: Vec<Line> = Vec::new();
     let freed = match (dry, permanent) {
@@ -149,16 +168,16 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     tail.push(line(
         format!(
             "  {}   {}{}",
-            pad_left(&human_size(plan.total_size()), 8),
+            pad_left(&human_size(size_of(&plan.items)), 8),
             pad(freed, path_width),
-            pad_left(&files_cell(plan.total_files()), files_width)
+            pad_left(&files_cell(total_files), files_width)
         ),
         bold(),
     ));
     tail.push(blank());
     if permanent {
         let text = if dry {
-            "In a real run this could not be undone: items would not go to the Trash."
+            "In a real run this could not be undone: nothing goes to the Trash."
         } else {
             "This cannot be undone. These items will not go to the Trash."
         };
@@ -194,41 +213,46 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
             ),
             bold(),
         ));
-    } else if review.refused > 0 {
-        tail.push(line(
-            format!(
-                "  !!  {} can't be removed and will be skipped",
-                items_text(review.refused)
-            ),
-            warning,
-        ));
-    } else if let Some(name) = app.fully_marked_group() {
-        let name = truncate_middle(&name, 28);
-        tail.push(line(
-            format!("  !!  All copies of {name} are marked. No copy will be kept."),
-            warning,
-        ));
     } else {
-        let ok = fg(Color::Green).patch(bold());
-        let root = truncate_middle(&root_name(app), 14);
-        // The gaps narrow so that a long root name does not push the last check out.
-        let gap = " ".repeat(
-            usize::from(WIDTH - 3 - 57 - width_of(&root).min(14))
-                .div_euclid(2)
-                .min(5),
-        );
-        let inside = format!(" all inside {root}");
-        tail.push(vec![
-            ("  ".into(), plain()),
-            ("ok".into(), ok),
-            (inside, plain()),
-            (gap.clone(), plain()),
-            ("ok".into(), ok),
-            (" none protected".into(), plain()),
-            (gap.clone(), plain()),
-            ("ok".into(), ok),
-            (" symlinks not followed".into(), plain()),
-        ]);
+        let all_copies = app.fully_marked_group();
+        if !review.refused.is_empty() {
+            tail.push(line(
+                format!(
+                    "  !!  {} can't be removed and will be skipped",
+                    items_text(review.refused.len())
+                ),
+                warning,
+            ));
+        }
+        if let Some(name) = &all_copies {
+            let name = truncate_middle(name, 28);
+            tail.push(line(
+                format!("  !!  All copies of {name} are marked. No copy will be kept."),
+                warning,
+            ));
+        }
+        if review.refused.is_empty() && all_copies.is_none() {
+            let ok = fg(Color::Green).patch(bold());
+            let root = truncate_middle(&root_name(app), 14);
+            // The gaps narrow so that a long root name does not push the last check out.
+            let gap = " ".repeat(
+                usize::from(WIDTH - 3 - 57 - width_of(&root).min(14))
+                    .div_euclid(2)
+                    .min(5),
+            );
+            let inside = format!(" all inside {root}");
+            tail.push(vec![
+                ("  ".into(), plain()),
+                ("ok".into(), ok),
+                (inside, plain()),
+                (gap.clone(), plain()),
+                ("ok".into(), ok),
+                (" none protected".into(), plain()),
+                (gap.clone(), plain()),
+                ("ok".into(), ok),
+                (" symlinks not followed".into(), plain()),
+            ]);
+        }
     }
     tail.push(blank());
 
@@ -260,21 +284,27 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     } else {
         total - start
     };
-    let size_of = |items: &[PlanItem]| items.iter().map(|i| i.size).sum();
     if start > 0 {
         let text = format!("{} above", human_count(start as u64));
         lines.push(hidden_line(size_of(&plan.items[..start]), text));
     }
     for item in &plan.items[start..start + shown] {
         let path = truncate_middle(&tilde(app, &item.path), path_width.saturating_sub(1));
+        let size = human_size(item.size);
+        let (size, style) = if refused(item) {
+            // The mark takes a column from the size's padding, or from the gap.
+            let gap = if width_of(&size) > 7 { "  " } else { "   " };
+            (format!(" - {}{gap}", pad_left(&size, 7)), dim())
+        } else {
+            (format!("  {}   ", pad_left(&size, 8)), plain())
+        };
         lines.push(line(
             format!(
-                "  {}   {}{}",
-                pad_left(&human_size(item.size), 8),
+                "{size}{}{}",
                 pad(&path, path_width),
                 pad_left(&files_cell(item.files), files_width)
             ),
-            plain(),
+            style,
         ));
     }
     if start + shown < total {
@@ -314,7 +344,7 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
             "Move to Trash"
         };
         // The gaps close up to make room for the scroll keys.
-        let gap = " ".repeat(if max_scroll > 0 { 3 } else { 7 });
+        let gap = " ".repeat(if max_scroll > 0 { 2 } else { 7 });
         let mut keys = vec![
             ("   enter".into(), bold()),
             (format!("   {run}{gap}"), plain()),
@@ -448,8 +478,8 @@ const LEFT: &[Entry] = &[
     ("PgUp/PgDn", "Move a page"),
     ("→ l enter", "Open the row"),
     ("← h", "Back to the parent"),
-    ("Home/End", "First / last row, or g G"),
-    ("1-7", "Go to a view, 7 is Marked"),
+    ("Home/End", "First / last row (g G)"),
+    ("1-7", "Go to a view"),
     ("tab", "Next view"),
     ("", ""),
     ("", "Mark and remove"),
@@ -468,15 +498,15 @@ const LEFT: &[Entry] = &[
 const RIGHT: &[Entry] = &[
     ("", "View"),
     ("/", "Filter by name or folder"),
-    ("s", "Sort: size, name, last used"),
+    ("s", "Sort by size, name or age"),
     ("o", "Reveal in file manager"),
     ("r", "Rescan this folder"),
     ("", ""),
     ("", "On screen"),
     ("[x]", "Marked"),
-    ("-", "protected or unknown contents: can't be marked"),
+    ("-", "Protected or unknown contents: can't be marked"),
     ("▸", "Can be opened"),
-    ("+", "Still growing, scan running"),
+    ("+", "Still growing"),
     ("DRY RUN", "Nothing will be removed"),
     ("", ""),
     ("", "Disklet"),
@@ -490,31 +520,39 @@ pub(super) fn help(buf: &mut Buffer, layout: Layout) {
     } else {
         (11, 11, 40)
     };
-    // Down to the footer, over the status line.
-    let rect = Rect::new(0, layout.top, layout.width, layout.height - 1 - layout.top);
-    let inner = usize::from(rect.height.saturating_sub(2));
     // Blank lines between sections go first when the screen is short.
-    let columns = [
-        (LEFT, 3, key_left, right_at),
-        (RIGHT, right_at + 1, key_right, layout.width - 1),
-    ]
-    .map(|(entries, x, key_width, end)| {
-        let what_width = usize::from(end.saturating_sub(x)).saturating_sub(key_width);
-        let mut rows: Vec<Row> = Vec::new();
-        for &(key, what) in entries {
-            if key.is_empty() {
-                rows.push((key, what.to_string()));
-                continue;
+    let lay_out = |inner: usize| {
+        [
+            (LEFT, 3, key_left, right_at),
+            // A column stays clear of the border.
+            (RIGHT, right_at + 1, key_right, layout.width - 2),
+        ]
+        .map(|(entries, x, key_width, end)| {
+            let what_width = usize::from(end.saturating_sub(x)).saturating_sub(key_width);
+            let mut rows: Vec<Row> = Vec::new();
+            for &(key, what) in entries {
+                if key.is_empty() {
+                    rows.push((key, what.to_string()));
+                    continue;
+                }
+                for (i, part) in wrap(what, what_width).into_iter().enumerate() {
+                    rows.push((if i == 0 { key } else { " " }, part));
+                }
             }
-            for (i, part) in wrap(what, what_width).into_iter().enumerate() {
-                rows.push((if i == 0 { key } else { " " }, part));
+            if rows.len() > inner {
+                rows.retain(|(key, what)| !key.is_empty() || !what.is_empty());
             }
-        }
-        if rows.len() > inner {
-            rows.retain(|(key, what)| !key.is_empty() || !what.is_empty());
-        }
-        (rows, x, key_width)
-    });
+            (rows, x, key_width)
+        })
+    };
+    // Down to the footer, over the status line. A short screen also gives up the
+    // line above the columns, so that the sections stay apart.
+    let full = usize::from(LEFT.len().max(RIGHT.len()) as u16);
+    let short = usize::from(layout.height.saturating_sub(layout.top + 3)) < full;
+    let top = layout.top - u16::from(short);
+    let rect = Rect::new(0, top, layout.width, layout.height - 1 - top);
+    let inner = usize::from(rect.height.saturating_sub(2));
+    let columns = lay_out(inner);
     // A blank first line when there is room for it.
     let first = u16::from(columns.iter().all(|(rows, ..)| rows.len() < inner));
     boxed(buf, rect, "Help", &[], false, plain());

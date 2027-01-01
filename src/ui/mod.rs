@@ -182,12 +182,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let buf = frame.buffer_mut();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
-        let text = format!(
-            "Disklet needs at least {MIN_WIDTH} × {MIN_HEIGHT} (now {} × {})",
-            area.width, area.height
-        );
         let width = usize::from(area.width);
-        let mut lines = wrap(&text, width);
+        // The sizes are kept whole: only the words before them wrap.
+        let needs = "Disklet needs at least";
+        let least = format!("{MIN_WIDTH} × {MIN_HEIGHT}");
+        let mut lines = wrap(&format!("{needs} {least}"), width);
+        if lines.len() > 1 {
+            lines = wrap(needs, width);
+            lines.push(least);
+        }
+        lines.push(format!("(now {} × {})", area.width, area.height));
         lines.extend(wrap("Enlarge the window, or press q to quit.", width));
         let top = area.height.saturating_sub(lines.len() as u16) / 2;
         for (y, line) in (top..).zip(&lines) {
@@ -361,7 +365,7 @@ fn status(buf: &mut Buffer, app: &App, layout: Layout) {
     let suffix = if app.filter.is_empty() || app.filtering {
         String::new()
     } else {
-        format!(" filter: {} (esc clears)", app.filter)
+        format!("   filter: {} (esc clears)", app.filter)
     };
     let suffix = truncate_middle(&suffix, usize::from(room));
     let left_room = room.saturating_sub(width_of(&suffix));
@@ -444,7 +448,7 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
                 ]
             }
         }
-        Some(Dialog::Confirm(_)) => &[("delete", "type to confirm"), ("esc", "cancel")],
+        Some(Dialog::Confirm(_)) => &[("type delete", "to confirm"), ("esc", "cancel")],
         Some(Dialog::Removing { .. }) => &[],
         Some(Dialog::Result(_)) => &[("any key", "close")],
         None if app.help => &[("?", "close help"), ("esc", "close help"), ("q", "quit")],

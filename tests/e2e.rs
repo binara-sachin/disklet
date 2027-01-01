@@ -96,6 +96,10 @@ fn scan_mark_and_dry_run_removes_nothing() {
 
 #[test]
 fn scan_mark_and_delete_permanently_removes_only_the_marked_folder() {
+    // Only debug builds can remove files in a scripted run.
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     fixture(&root);
@@ -131,6 +135,10 @@ fn a_scripted_run_removes_nothing_unless_allowed() {
 
 #[test]
 fn an_incomplete_confirmation_word_removes_nothing() {
+    // Only debug builds can remove files in a scripted run.
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     fixture(&root);

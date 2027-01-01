@@ -74,6 +74,7 @@ fn new_app(args: &Args, root: PathBuf, remover: Arc<dyn Remover>) -> io::Result<
         classify: args.classify_config(),
         scan: args.scan_options(),
         dry_run: args.dry_run,
+        allow_shared_folders: args.allow_shared_folders,
         remover,
     })
 }
@@ -191,7 +192,9 @@ fn render_once(
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     for code in keys {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-        settle(&mut app, Duration::from_secs(30));
+        if !settle(&mut app, Duration::from_secs(30)) {
+            return Err(io::Error::other("scan did not finish"));
+        }
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
     }
     write!(out, "{}", ui::buffer_to_text(terminal.backend().buffer()))

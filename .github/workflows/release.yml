@@ -12,11 +12,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check-tag:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the crate version
+        shell: bash
+        run: |
+          version="v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2
+            exit 1
+          fi
+
   ci:
+    needs: check-tag
     uses: ./.github/workflows/ci.yml
 
   build:
-    needs: ci
+    needs: [check-tag, ci]
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -33,14 +48,6 @@ jobs:
             target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
-      - name: Check the tag matches the crate version
-        shell: bash
-        run: |
-          version="v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-          if [ "$version" != "$GITHUB_REF_NAME" ]; then
-            echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2
-            exit 1
-          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

@@ -73,7 +73,8 @@ impl Plan {
 
 /// Performs the actual removal; replaceable in tests.
 pub trait Remover: Send + Sync {
-    /// Moves `path` to the trash.
+    /// Moves `path` to the trash. An [`io::ErrorKind::Unsupported`] error means
+    /// it was not attempted, because the item cannot go there safely.
     fn trash(&self, path: &Path) -> io::Result<()>;
     /// Deletes `path` for good.
     fn delete_permanently(&self, path: &Path) -> io::Result<()>;
@@ -98,7 +99,8 @@ impl Remover for SystemRemover {
         #[cfg(windows)]
         let path = &{
             if changes_without_verbatim(path) {
-                return Err(io::Error::other(
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
                     "this name cannot be moved to the Recycle Bin safely; use permanent delete (D)",
                 ));
             }
@@ -143,6 +145,36 @@ fn changes_without_verbatim(path: &Path) -> bool {
     })
 }
 
+/// The mount point `path` is under, going by the text of `/proc/self/mountinfo`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mount_point_of(mountinfo: &str, path: &Path) -> Option<PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|field| PathBuf::from(unescape_octal(field)))
+        .filter(|mount| path.starts_with(mount))
+        .max_by_key(|mount| mount.components().count())
+}
+
+/// Undoes the `\040` style escapes of the mount table.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_octal(field: &str) -> String {
+    let mut out = Vec::with_capacity(field.len());
+    let mut rest = field.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if let (b'\\', [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', after @ ..]) =
+            (byte, tail)
+        {
+            out.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+            rest = after;
+        } else {
+            out.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Refuses to trash an item whose volume is not the one the home Trash is on.
 #[cfg(unix)]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -150,11 +182,33 @@ fn check_trash_volume(item: &Path, data_dir: Option<&Path>) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     // The data folder may not exist yet; it will be made on its ancestor's volume.
-    let trash = data_dir
-        .and_then(|dir| dir.ancestors().find_map(|dir| dir.metadata().ok()))
+    let existing = data_dir
+        .and_then(|dir| dir.ancestors().find(|dir| dir.metadata().is_ok()))
         .ok_or_else(other_volume_error)?;
-    let parent = item.parent().unwrap_or(item).symlink_metadata()?;
-    same_volume(trash.dev(), parent.dev())
+    let parent = item.parent().unwrap_or(item);
+    same_volume(existing.metadata()?.dev(), parent.symlink_metadata()?.dev())?;
+    // Bind mounts share a device number, yet nothing can be renamed across them.
+    #[cfg(target_os = "linux")]
+    same_mount(existing, parent)?;
+    Ok(())
+}
+
+/// Refuses two paths that lie under different mount points.
+#[cfg(target_os = "linux")]
+fn same_mount(trash: &Path, parent: &Path) -> io::Result<()> {
+    // Without the table, the device comparison has to do.
+    let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Ok(());
+    };
+    let mount = |path: &Path| {
+        let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        mount_point_of(&table, &real)
+    };
+    if mount(trash) == mount(parent) {
+        Ok(())
+    } else {
+        Err(other_volume_error())
+    }
 }
 
 #[cfg(unix)]
@@ -170,7 +224,10 @@ fn same_volume(trash_dev: u64, item_dev: u64) -> io::Result<()> {
 #[cfg(unix)]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn other_volume_error() -> io::Error {
-    io::Error::other("no safe Trash on this volume; use permanent delete (D)")
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no safe Trash on this volume; use permanent delete (D)",
+    )
 }
 
 /// What happened to one item.
@@ -189,8 +246,6 @@ pub enum Outcome {
 /// An item together with its outcome.
 #[derive(Debug, Clone)]
 pub struct ItemResult {
-    /// The [`PlanItem::id`] of the item.
-    pub id: u32,
     /// The item from the plan.
     pub item: PlanItem,
     /// What happened to it.
@@ -242,7 +297,6 @@ pub fn execute(
     let mut results = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
         let result = ItemResult {
-            id: item.id,
             item: item.clone(),
             outcome: remove_one(item, plan, ctx, remover),
         };
@@ -276,6 +330,11 @@ fn remove_one(item: &PlanItem, plan: &Plan, ctx: &SafetyContext, remover: &dyn R
     };
     match removed {
         Ok(()) => Outcome::Removed,
+        Err(error)
+            if plan.method == Method::Trash && error.kind() == io::ErrorKind::Unsupported =>
+        {
+            Outcome::Refused(Refusal::NoTrash)
+        }
         Err(error) => Outcome::Failed(error.to_string()),
     }
 }
@@ -364,7 +423,7 @@ mod tests {
         };
         let plan = Plan::new(vec![item], Method::Permanent, false);
         let report = execute(&plan, &ctx, &SystemRemover, &mut |_| {});
-        assert_eq!(report.results[0].id, 7);
+        assert_eq!(report.results[0].item.id, 7);
         assert_eq!(
             report.results[0].outcome,
             Outcome::Refused(Refusal::Changed)
@@ -381,6 +440,55 @@ mod tests {
         fn delete_permanently(&self, _: &Path) -> io::Result<()> {
             Err(io::Error::other("no delete here"))
         }
+    }
+
+    struct NoTrashHere;
+
+    impl Remover for NoTrashHere {
+        fn trash(&self, _: &Path) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no"))
+        }
+        fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+            panic!("delete called for {}", path.display())
+        }
+    }
+
+    #[test]
+    fn an_unsupported_trash_is_a_refusal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = SafetyContext::new(tmp.path(), None).unwrap();
+        let path = ctx.root().join("one");
+        std::fs::write(&path, b"x").unwrap();
+        let item = PlanItem {
+            id: 0,
+            kind: EntryKind::File,
+            path: path.clone(),
+            size: 1,
+            files: 1,
+        };
+        let plan = Plan::new(vec![item], Method::Trash, false);
+        let report = execute(&plan, &ctx, &NoTrashHere, &mut |_| {});
+        assert_eq!(
+            report.results[0].outcome,
+            Outcome::Refused(Refusal::NoTrash)
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn mount_points_come_from_the_mount_table() {
+        let table = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     40 22 8:1 /data /home/sam/data rw shared:1 - ext4 /dev/sda1 rw\n\
+                     41 22 0:5 / /mnt/my\\040disk rw - tmpfs tmpfs rw\n";
+        let mount = |path: &str| mount_point_of(table, Path::new(path));
+        assert_eq!(mount("/home/sam/x"), Some(PathBuf::from("/")));
+        assert_eq!(
+            mount("/home/sam/data/x"),
+            Some(PathBuf::from("/home/sam/data"))
+        );
+        assert_eq!(mount("/home/sam/database"), Some(PathBuf::from("/")));
+        assert_eq!(mount("/mnt/my disk/a"), Some(PathBuf::from("/mnt/my disk")));
+        assert_eq!(mount_point_of("", Path::new("/a")), None);
     }
 
     #[test]
