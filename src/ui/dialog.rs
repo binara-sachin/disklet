@@ -4,12 +4,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
-use crate::app::App;
-use crate::delete::{Method, Outcome, Report};
-use crate::fmt::{human_count, human_size, items_text, truncate_middle};
+use crate::app::{App, Review};
+use crate::delete::{Method, Outcome, PlanItem, Report};
+use crate::fmt::{files_text, human_count, human_size, items_text, truncate_middle};
 
 use super::{
-    badge, bold, fg, pad, pad_left, plain, put, root_name, spans, tilde, width_of, Layout,
+    badge, bold, fg, pad, pad_left, plain, put, root_name, spans, tilde, width_of, wrap, Layout,
 };
 
 const WIDTH: u16 = 78;
@@ -93,26 +93,25 @@ fn centred(layout: Layout, width: u16, rows: usize) -> Rect {
     )
 }
 
-fn files_text(count: u64) -> String {
-    let noun = if count == 1 { "file " } else { "files" };
-    format!("{} {noun}", human_count(count))
+/// A file count for a right-aligned column, where the nouns line up.
+fn files_cell(count: u64) -> String {
+    let space = if count == 1 { " " } else { "" };
+    format!("{}{space}", files_text(count))
 }
 
-pub(super) fn confirm(
-    buf: &mut Buffer,
-    app: &App,
-    layout: Layout,
-    permanent: bool,
-    typed: &str,
-    refused: usize,
-) {
+/// A line standing for the items not listed.
+fn hidden_line(size: u64, text: String) -> Line {
+    line(
+        format!("  {}   … {text}", pad_left(&human_size(size), 8)),
+        plain(),
+    )
+}
+
+/// Draws the review; returns how far its list can be scrolled.
+pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Review) -> usize {
     let dry = app.config.dry_run;
-    let method = if permanent {
-        Method::Permanent
-    } else {
-        Method::Trash
-    };
-    let plan = app.plan(method);
+    let permanent = review.permanent;
+    let plan = &review.plan;
     let count = items_text(plan.items.len());
     let title = match (dry, permanent) {
         (false, false) => format!("Move {count} to Trash"),
@@ -121,6 +120,20 @@ pub(super) fn confirm(
         (true, true) => format!("Would remove {count} (Delete permanently)"),
     };
     let red = fg(Color::Red);
+    let warning = fg(Color::Yellow).patch(bold());
+    let inner = usize::from(WIDTH.min(layout.width).saturating_sub(2));
+    // The file counts and the total share one column, as wide as they need.
+    let files_width = plan
+        .items
+        .iter()
+        .map(|item| item.files)
+        .chain([plan.total_files()])
+        .map(|files| usize::from(width_of(&files_cell(files))))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    // Margins, the size and the gap after it take the rest.
+    let path_width = inner.saturating_sub(15 + files_width);
 
     // Everything below the list of items.
     let mut tail: Vec<Line> = Vec::new();
@@ -137,17 +150,22 @@ pub(super) fn confirm(
         format!(
             "  {}   {}{}",
             pad_left(&human_size(plan.total_size()), 8),
-            pad(freed, 47),
-            pad_left(&files_text(plan.total_files()), 14)
+            pad(freed, path_width),
+            pad_left(&files_cell(plan.total_files()), files_width)
         ),
         bold(),
     ));
     tail.push(blank());
     if permanent {
-        tail.push(line(
-            "   !!   This cannot be undone. These items will not go to the Trash.",
-            red.patch(bold()),
-        ));
+        let text = if dry {
+            "In a real run this could not be undone: items would not go to the Trash."
+        } else {
+            "This cannot be undone. These items will not go to the Trash."
+        };
+        for (i, part) in wrap(text, inner.saturating_sub(9)).iter().enumerate() {
+            let mark = if i == 0 { "!!" } else { "  " };
+            tail.push(line(format!("   {mark}   {part}"), red.patch(bold())));
+        }
         tail.push(blank());
     } else if dry {
         tail.push(line(
@@ -176,13 +194,19 @@ pub(super) fn confirm(
             ),
             bold(),
         ));
-    } else if refused > 0 {
+    } else if review.refused > 0 {
         tail.push(line(
             format!(
                 "  !!  {} can't be removed and will be skipped",
-                items_text(refused)
+                items_text(review.refused)
             ),
-            fg(Color::Yellow).patch(bold()),
+            warning,
+        ));
+    } else if let Some(name) = app.fully_marked_group() {
+        let name = truncate_middle(&name, 28);
+        tail.push(line(
+            format!("  !!  All copies of {name} are marked. No copy will be kept."),
+            warning,
         ));
     } else {
         let ok = fg(Color::Green).patch(bold());
@@ -208,50 +232,6 @@ pub(super) fn confirm(
     }
     tail.push(blank());
 
-    if permanent {
-        tail.push(vec![
-            ("  Type ".into(), plain()),
-            ("delete".into(), red.patch(bold())),
-            (" to confirm:  ".into(), plain()),
-            (format!("{typed}_"), red.patch(bold())),
-        ]);
-        tail.push(line(
-            "  enter works once the word is complete. All other keys are off.",
-            plain(),
-        ));
-        tail.push(blank());
-        tail.push(vec![
-            ("  esc".into(), bold()),
-            (" cancel     ".into(), plain()),
-            (
-                format!("Dry run is {}.", if dry { "on" } else { "off" }),
-                plain(),
-            ),
-        ]);
-    } else {
-        let run = if dry {
-            "Run dry run  "
-        } else {
-            "Move to Trash"
-        };
-        tail.push(vec![
-            ("   enter".into(), bold()),
-            (format!("   {run}       "), plain()),
-            ("D".into(), bold()),
-            ("  Delete permanently…       ".into(), plain()),
-            ("esc".into(), bold()),
-            ("  Cancel".into(), plain()),
-        ]);
-        tail.push(line(
-            if dry {
-                "  Dry run is on. Press n to turn it off."
-            } else {
-                "  Dry run is off. Press n to turn it on."
-            },
-            plain(),
-        ));
-    }
-
     let mut lines = vec![blank()];
     if dry {
         lines.push(vec![
@@ -266,34 +246,93 @@ pub(super) fn confirm(
     }
 
     // Borders take two rows and the box keeps one row clear above and below.
+    let keys_height = if permanent { 4 } else { 2 };
     let room = usize::from(layout.height)
-        .saturating_sub(4 + lines.len() + tail.len())
-        .max(1);
-    let shown = if plan.items.len() > room {
-        room - 1
+        .saturating_sub(4 + lines.len() + tail.len() + keys_height)
+        .max(3);
+    let total = plan.items.len();
+    // At the end of the list, one of the rows says what is above.
+    let max_scroll = if total > room { total - (room - 1) } else { 0 };
+    let start = review.scroll.min(max_scroll);
+    let rows = room - usize::from(start > 0);
+    let shown = if total - start > rows {
+        rows - 1
     } else {
-        plan.items.len()
+        total - start
     };
-    for item in &plan.items[..shown] {
-        let path = truncate_middle(&tilde(app, &item.path), 46);
+    let size_of = |items: &[PlanItem]| items.iter().map(|i| i.size).sum();
+    if start > 0 {
+        let text = format!("{} above", human_count(start as u64));
+        lines.push(hidden_line(size_of(&plan.items[..start]), text));
+    }
+    for item in &plan.items[start..start + shown] {
+        let path = truncate_middle(&tilde(app, &item.path), path_width.saturating_sub(1));
         lines.push(line(
             format!(
                 "  {}   {}{}",
                 pad_left(&human_size(item.size), 8),
-                pad(&path, 47),
-                pad_left(&files_text(item.files), 14)
+                pad(&path, path_width),
+                pad_left(&files_cell(item.files), files_width)
             ),
             plain(),
         ));
     }
-    if shown < plan.items.len() {
-        let rest: u64 = plan.items[shown..].iter().map(|i| i.size).sum();
-        lines.push(line(
-            format!(
-                "  {}   … and {} more",
-                pad_left(&human_size(rest), 8),
-                human_count((plan.items.len() - shown) as u64)
+    if start + shown < total {
+        let rest = &plan.items[start + shown..];
+        let text = format!("and {} more", human_count(rest.len() as u64));
+        lines.push(hidden_line(size_of(rest), text));
+    }
+
+    if permanent {
+        tail.push(vec![
+            ("  Type ".into(), plain()),
+            ("delete".into(), red.patch(bold())),
+            (" to confirm:  ".into(), plain()),
+            (format!("{}_", review.typed), red.patch(bold())),
+        ]);
+        tail.push(line(
+            "  enter works once the word is complete. All other keys are off.",
+            plain(),
+        ));
+        tail.push(blank());
+        let mut keys = vec![
+            ("  esc".into(), bold()),
+            (" cancel     ".into(), plain()),
+            (
+                format!("Dry run is {}.", if dry { "on" } else { "off" }),
+                plain(),
             ),
+        ];
+        if max_scroll > 0 {
+            keys.extend([("     ↑↓".into(), bold()), (" scroll".into(), plain())]);
+        }
+        tail.push(keys);
+    } else {
+        let run = if dry {
+            "Run dry run  "
+        } else {
+            "Move to Trash"
+        };
+        // The gaps close up to make room for the scroll keys.
+        let gap = " ".repeat(if max_scroll > 0 { 3 } else { 7 });
+        let mut keys = vec![
+            ("   enter".into(), bold()),
+            (format!("   {run}{gap}"), plain()),
+            ("D".into(), bold()),
+            (format!("  Delete permanently…{gap}"), plain()),
+            ("esc".into(), bold()),
+            ("  Cancel".into(), plain()),
+        ];
+        if max_scroll > 0 {
+            keys.extend([("   ↑↓".into(), bold()), ("  scroll".into(), plain())]);
+        }
+        tail.push(keys);
+        tail.push(line(
+            if dry {
+                "  Dry run is on. Press n to turn it off."
+            } else {
+                "  Dry run is off. Press n to turn it on."
+            },
             plain(),
         ));
     }
@@ -303,6 +342,7 @@ pub(super) fn confirm(
     let rect = centred(layout, WIDTH, lines.len());
     let edge = if permanent { red } else { plain() };
     boxed(buf, rect, &title, &lines, permanent, edge);
+    max_scroll
 }
 
 pub(super) fn removing(buf: &mut Buffer, layout: Layout, done: usize, total: usize, dry: bool) {
@@ -399,13 +439,18 @@ pub(super) fn result(buf: &mut Buffer, app: &App, layout: Layout, report: &Repor
 /// A heading, or a key and what it does.
 type Entry = (&'static str, &'static str);
 
+/// An entry as drawn, after wrapping its description.
+type Row = (&'static str, String);
+
 const LEFT: &[Entry] = &[
     ("", "Move"),
     ("↑ ↓   k j", "Move in the column"),
+    ("PgUp/PgDn", "Move a page"),
     ("→ l enter", "Open the row"),
     ("← h", "Back to the parent"),
-    ("g G", "First / last row"),
+    ("Home/End", "First / last row, or g G"),
     ("1-7", "Go to a view, 7 is Marked"),
+    ("tab", "Next view"),
     ("", ""),
     ("", "Mark and remove"),
     ("space", "Mark or unmark the row"),
@@ -422,14 +467,14 @@ const LEFT: &[Entry] = &[
 
 const RIGHT: &[Entry] = &[
     ("", "View"),
-    ("/", "Filter this column by name"),
+    ("/", "Filter by name or folder"),
     ("s", "Sort: size, name, last used"),
     ("o", "Reveal in file manager"),
     ("r", "Rescan this folder"),
     ("", ""),
     ("", "On screen"),
     ("[x]", "Marked"),
-    ("-", "Protected, can't be marked"),
+    ("-", "protected or unknown contents: can't be marked"),
     ("▸", "Can be opened"),
     ("+", "Still growing, scan running"),
     ("DRY RUN", "Nothing will be removed"),
@@ -443,14 +488,38 @@ pub(super) fn help(buf: &mut Buffer, layout: Layout) {
     let (key_left, key_right, right_at) = if layout.wide {
         (15, 12, 52)
     } else {
-        (9, 10, 40)
+        (11, 11, 40)
     };
-    let rect = Rect::new(0, layout.top, layout.width, layout.bottom - layout.top + 1);
+    // Down to the footer, over the status line.
+    let rect = Rect::new(0, layout.top, layout.width, layout.height - 1 - layout.top);
+    let inner = usize::from(rect.height.saturating_sub(2));
+    // Blank lines between sections go first when the screen is short.
+    let columns = [
+        (LEFT, 3, key_left, right_at),
+        (RIGHT, right_at + 1, key_right, layout.width - 1),
+    ]
+    .map(|(entries, x, key_width, end)| {
+        let what_width = usize::from(end.saturating_sub(x)).saturating_sub(key_width);
+        let mut rows: Vec<Row> = Vec::new();
+        for &(key, what) in entries {
+            if key.is_empty() {
+                rows.push((key, what.to_string()));
+                continue;
+            }
+            for (i, part) in wrap(what, what_width).into_iter().enumerate() {
+                rows.push((if i == 0 { key } else { " " }, part));
+            }
+        }
+        if rows.len() > inner {
+            rows.retain(|(key, what)| !key.is_empty() || !what.is_empty());
+        }
+        (rows, x, key_width)
+    });
     // A blank first line when there is room for it.
-    let first = u16::from(usize::from(rect.height) > LEFT.len() + 2);
+    let first = u16::from(columns.iter().all(|(rows, ..)| rows.len() < inner));
     boxed(buf, rect, "Help", &[], false, plain());
-    for (entries, x, key_width) in [(LEFT, 3, key_left), (RIGHT, right_at + 1, key_right)] {
-        for (i, &(key, what)) in entries.iter().enumerate() {
+    for (rows, x, key_width) in columns {
+        for (i, (key, what)) in rows.iter().enumerate() {
             let y = rect.y + 1 + first + i as u16;
             if y >= rect.y + rect.height - 1 {
                 break;
@@ -458,7 +527,7 @@ pub(super) fn help(buf: &mut Buffer, layout: Layout) {
             let room = layout.width.saturating_sub(x + 1);
             if key.is_empty() {
                 put(buf, x, y, room, what, bold());
-            } else if key == "DRY RUN" {
+            } else if *key == "DRY RUN" {
                 let gap = " ".repeat(key_width - 9);
                 spans(
                     buf,

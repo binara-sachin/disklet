@@ -4,27 +4,25 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::app::{App, Dupes, Key, View};
+use crate::app::{open_hint, App, Dupes, Key, View};
 use crate::classify::Category;
 use crate::fmt::{
-    age, bar, display_name, human_count, human_size, truncate_keep_leaf, truncate_middle,
+    age, bar, display_name, files_text, human_count, human_size, truncate_keep_leaf,
+    truncate_keep_parent_start, truncate_middle,
 };
 use crate::model::{NodeId, ScanState};
+use crate::safety::Refusal;
 use crate::scan::EntryKind;
 
 use super::{
-    bold, dim, fg, key_is_node, pad, pad_left, plain, put, reversed, root_name, spans, tilde,
-    width_of, wrap, Layout,
+    bold, dim, fg, pad, pad_left, plain, put, reversed, root_name, spans, tilde, wrap, Layout,
 };
 
 /// Name of an opened level.
 pub(super) fn level_name(app: &App, key: Key) -> String {
     match key {
         Key::Node(id) => display_name(&app.tree.node(id).name),
-        Key::Group(g) => app
-            .copies(g)
-            .first()
-            .map_or_else(String::new, |&id| display_name(&app.tree.node(id).name)),
+        Key::Group(g) => app.group_name(&app.copies(g)),
     }
 }
 
@@ -50,13 +48,18 @@ pub(super) fn draw(buf: &mut Buffer, app: &mut App, layout: Layout) {
 
 fn borders(buf: &mut Buffer, app: &App, layout: Layout) {
     let list_title = match app.stack.last() {
+        // Without the breadcrumb's room, the title says where this level is.
+        Some(&Key::Node(id)) if !layout.wide => truncate_keep_leaf(
+            &tilde(app, &app.tree.path(id)),
+            usize::from(layout.list.width.saturating_sub(4)),
+        ),
         Some(&key) => level_name(app, key),
         None if app.view == View::Folders => root_name(app),
         None => app.view.title().to_string(),
     };
     let preview_title = app
         .current()
-        .map_or_else(String::new, |row| match key_is_node(row.key) {
+        .map_or_else(String::new, |row| match row.key.node() {
             Some(id) => display_name(&app.tree.node(id).name),
             None => row.label.clone(),
         });
@@ -117,12 +120,13 @@ pub(super) fn view_size(app: &App, view: View) -> String {
         View::Folders => sized(app.tree.node(app.tree.root()).size, app.scanning()),
         View::Duplicates => match app.duplicate_total() {
             Some(bytes) => sized(bytes, false),
+            None if !app.scanning() && matches!(app.dupes, Dupes::NotStarted) => missing("press 6"),
             None => missing("--"),
         },
         View::Marked if app.marks.is_empty() => missing("none"),
         View::Marked => sized(app.marked_size(), false),
         _ => {
-            let category = view.category().unwrap_or(Category::LargeFiles);
+            let category = view.category().expect("category view");
             sized(
                 app.tree.category_total(category),
                 app.tree.category_growing(category),
@@ -236,10 +240,7 @@ impl Mark {
     fn styles(self) -> (Style, Style) {
         match self {
             Mark::None => (plain(), plain()),
-            Mark::Own => {
-                let style = fg(Color::Yellow).add_modifier(Modifier::BOLD);
-                (style, style)
-            }
+            Mark::Own => (fg(Color::Yellow).add_modifier(Modifier::BOLD), bold()),
             Mark::Inherited => (fg(Color::Yellow), plain()),
             Mark::Protected => (dim(), dim()),
         }
@@ -259,44 +260,60 @@ fn is_dir(app: &App, id: NodeId) -> bool {
     app.tree.node(id).kind == EntryKind::Dir
 }
 
+/// The visible rows' labels, cut to `width` so that two rows stay distinct.
+fn row_labels(app: &App, width: usize) -> Vec<String> {
+    let rows = || app.rows.iter().skip(app.offset).take(app.page);
+    let cut: Vec<String> = rows()
+        .map(|r| truncate_keep_leaf(&r.label, width))
+        .collect();
+    rows()
+        .zip(&cut)
+        .map(|(row, label)| {
+            if cut.iter().filter(|&other| other == label).count() > 1 {
+                truncate_keep_parent_start(&row.label, width)
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
+}
+
 fn list(buf: &mut Buffer, app: &App, rect: Rect) {
     let name_width = usize::from(rect.width.saturating_sub(17));
     let largest = app.rows.iter().map(|r| r.size).max().unwrap_or(0);
     let visible = app.rows.iter().enumerate().skip(app.offset).take(app.page);
-    for (line, (index, row)) in visible.enumerate() {
+    let labels = row_labels(app, name_width);
+    for (line, ((index, row), label)) in visible.zip(labels).enumerate() {
         let y = rect.y + line as u16;
         let (mark, size, growing, openable) = match row.key {
             Key::Node(id) => {
-                let (size, growing) = size_cells(app, id, app.tree.node(id).size);
+                let (size, growing) = size_cells(app, id, row.size);
                 (mark_of(app, id), size, growing, is_dir(app, id))
             }
             Key::Group(_) => (Mark::None, pad_left(&human_size(row.size), 8), " ", true),
         };
-        let (marker_style, mut style) = mark.styles();
-        let mut marker_style = marker_style;
-        let mut bar_style = style;
-        let arrow_style = if mark == Mark::Own {
-            style
+        let (mut marker_style, mut name_style) = mark.styles();
+        let mut size_style = if mark == Mark::Protected {
+            dim()
         } else {
-            fg(Color::Cyan)
+            plain()
+        };
+        let bar_style = match mark {
+            Mark::Own => fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Mark::Protected => dim(),
+            Mark::None | Mark::Inherited => plain(),
         };
         if index == app.cursor {
             marker_style = marker_style.add_modifier(Modifier::REVERSED);
-            style = style.add_modifier(Modifier::REVERSED);
+            name_style = reversed();
+            size_style = reversed();
         }
-        if mark == Mark::Protected {
-            bar_style = dim();
-        }
-        let current = match row.key {
-            Key::Node(id) => app.tree.node(id).size,
-            Key::Group(_) => row.size,
-        };
         let fraction = if largest == 0 {
             0.0
         } else {
-            current as f64 / largest as f64
+            row.size as f64 / largest as f64
         };
-        let name = pad(&truncate_keep_leaf(&row.label, name_width), name_width);
+        let name = pad(&label, name_width);
         spans(
             buf,
             rect.x,
@@ -304,12 +321,12 @@ fn list(buf: &mut Buffer, app: &App, rect: Rect) {
             rect.width,
             &[
                 (mark.marker(), marker_style),
-                (" ", style),
-                (&name, style),
-                (&size, style),
-                (growing, style),
+                (" ", name_style),
+                (&name, name_style),
+                (&size, size_style),
+                (growing, size_style),
                 (&bar(fraction, 3), bar_style),
-                (if openable { "▸" } else { " " }, arrow_style),
+                (if openable { "▸" } else { " " }, fg(Color::Cyan)),
             ],
         );
     }
@@ -362,7 +379,7 @@ fn list(buf: &mut Buffer, app: &App, rect: Rect) {
         let hints = [
             "space unmarks a row",
             "u unmarks everything",
-            "x reviews the list",
+            "x opens the review",
         ];
         let start = below as u16 + 1;
         if usize::from(start) + hints.len() <= usize::from(rect.height) {
@@ -401,6 +418,21 @@ fn kind_lines(app: &App, id: NodeId) -> Vec<String> {
     lines
 }
 
+/// Why a protected node cannot be marked.
+fn protection_lines(app: &App, id: NodeId, width: usize) -> Vec<String> {
+    let Some(refusal) = app.refusal(id) else {
+        return Vec::new();
+    };
+    let reason = match &refusal {
+        Refusal::Protected(reason) => (*reason).to_string(),
+        other => other.to_string(),
+    };
+    wrap(
+        &format!("Protected: {reason}.{}", open_hint(&refusal)),
+        width,
+    )
+}
+
 /// The facts about a node shown under the preview.
 fn details(app: &App, id: NodeId, width: usize) -> Vec<String> {
     let node = app.tree.node(id);
@@ -410,13 +442,9 @@ fn details(app: &App, id: NodeId, width: usize) -> Vec<String> {
         "today" => Some("last used today".to_string()),
         text => Some(format!("last used {text} ago")),
     };
-    let files = |count: u64| {
-        let noun = if count == 1 { "file" } else { "files" };
-        format!("{} {noun}", human_count(count))
-    };
     let mut lines = vec![path];
     if node.kind == EntryKind::Dir {
-        let mut line = files(node.files);
+        let mut line = files_text(node.files);
         if let Some(ago) = ago {
             line = format!("{line}  {ago}");
         }
@@ -426,9 +454,11 @@ fn details(app: &App, id: NodeId, width: usize) -> Vec<String> {
         } else if node.error {
             lines.push("Unreadable; contents unknown".to_string());
         }
+        lines.extend(protection_lines(app, id, width));
         lines.extend(kind_lines(app, id));
     } else {
-        lines.push(format!("{}  {}", human_size(node.size), files(1)));
+        lines.push(format!("{}  {}", human_size(node.size), files_text(1)));
+        lines.extend(protection_lines(app, id, width));
         let kind = kind_lines(app, id);
         if !kind.is_empty() {
             lines.push(String::new());
@@ -440,14 +470,6 @@ fn details(app: &App, id: NodeId, width: usize) -> Vec<String> {
 }
 
 fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
-    // The legend explains ` - ` whenever a row on screen carries it.
-    let mut protected = app
-        .rows
-        .iter()
-        .skip(app.offset)
-        .take(app.page)
-        .any(|r| matches!(key_is_node(r.key), Some(id) if mark_of(app, id) == Mark::Protected));
-
     let Some(row) = app.current() else { return };
     let text_width = usize::from(rect.width.saturating_sub(2));
     let text = |buf: &mut Buffer, line: u16, content: &str, style: Style| {
@@ -485,9 +507,9 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
         }
     };
 
-    // Rule, detail lines, then the legend or a blank line.
+    // Rule, detail lines, then a blank line.
     let reserved = if detail.is_empty() {
-        u16::from(protected)
+        0
     } else {
         detail.len() as u16 + 2
     };
@@ -503,28 +525,23 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
         children.len()
     };
     let name_width = usize::from(rect.width.saturating_sub(15));
+    let copy_labels = match row.key {
+        Key::Group(g) => app.copy_labels(g),
+        Key::Node(_) => Vec::new(),
+    };
     for (line, &id) in children.iter().take(shown).enumerate() {
         let mark = mark_of(app, id);
-        protected |= mark == Mark::Protected;
         let (marker_style, style) = mark.styles();
         let node = app.tree.node(id);
-        let label = match row.key {
-            Key::Group(_) => {
-                let path = app.tree.path(id);
-                crate::app::copy_label(&path, app.tree.root_path())
-            }
-            Key::Node(_) => display_name(&node.name),
-        };
+        let label = copy_labels
+            .iter()
+            .find(|(copy, _)| *copy == id)
+            .map_or_else(|| display_name(&node.name), |(_, label)| label.clone());
         let (size, growing) = size_cells(app, id, node.size);
         let arrow = if node.kind == EntryKind::Dir {
             "▸"
         } else {
             " "
-        };
-        let arrow_style = if mark == Mark::Own {
-            style
-        } else {
-            fg(Color::Cyan)
         };
         spans(
             buf,
@@ -541,7 +558,7 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
                 ),
                 (&size, style),
                 (growing, style),
-                (arrow, arrow_style),
+                (arrow, fg(Color::Cyan)),
             ],
         );
     }
@@ -565,12 +582,6 @@ fn preview(buf: &mut Buffer, app: &App, rect: Rect) {
         for (i, line) in detail.iter().enumerate() {
             let line = truncate_middle(line, text_width);
             text(buf, first + 1 + i as u16, &line, plain());
-        }
-    }
-    if protected {
-        let legend = "- protected: can't be marked";
-        if width_of(legend) <= rect.width {
-            text(buf, rect.height - 1, legend, dim());
         }
     }
 }

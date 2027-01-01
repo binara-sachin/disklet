@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Dialog, Key, View};
+use crate::app::{App, Dialog, Review, View};
 use crate::fmt::{display_path, human_count, human_rate, human_size, items_text, truncate_middle};
 
 const MIN_WIDTH: u16 = 80;
@@ -186,8 +186,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             "Disklet needs at least {MIN_WIDTH} × {MIN_HEIGHT} (now {} × {})",
             area.width, area.height
         );
-        let x = area.width.saturating_sub(width_of(&text)) / 2;
-        put(buf, x, area.height / 2, area.width, &text, plain());
+        let width = usize::from(area.width);
+        let mut lines = wrap(&text, width);
+        lines.extend(wrap("Enlarge the window, or press q to quit.", width));
+        let top = area.height.saturating_sub(lines.len() as u16) / 2;
+        for (y, line) in (top..).zip(&lines) {
+            let x = area.width.saturating_sub(width_of(line)) / 2;
+            put(buf, x, y, area.width, line, plain());
+        }
         return;
     }
     let layout = Layout::new(area.width, area.height);
@@ -205,12 +211,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         dry_run_badge(buf, app, layout);
     }
     footer(buf, app, layout);
+    let mut max_scroll = 0;
     match &app.dialog {
-        Some(Dialog::Confirm {
-            permanent,
-            typed,
-            refused,
-        }) => dialog::confirm(buf, app, layout, *permanent, typed, *refused),
+        Some(Dialog::Confirm(review)) => max_scroll = dialog::confirm(buf, app, layout, review),
         Some(Dialog::Removing {
             done,
             total,
@@ -220,6 +223,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(Dialog::Result(report)) => dialog::result(buf, app, layout, report),
         None if app.help => dialog::help(buf, layout),
         None => {}
+    }
+    if let Some(Dialog::Confirm(review)) = &mut app.dialog {
+        review.max_scroll = max_scroll;
+        review.scroll = review.scroll.min(max_scroll);
     }
 }
 
@@ -240,7 +247,9 @@ fn header(buf: &mut Buffer, app: &App, layout: Layout) {
     let elapsed = app.elapsed().as_secs_f64();
     let files = human_count(root.files);
     let size = human_size(root.size);
-    let right = if app.scanning() {
+    let right = if app.rescanning() {
+        format!("rescanning…  {files} files  {size}")
+    } else if app.scanning() {
         let rate = human_rate(root.files as f64 / elapsed.max(0.001));
         format!("scanning  {files} files  {size}  {rate} files/s  {elapsed:.1}s")
     } else {
@@ -341,34 +350,33 @@ fn switcher(buf: &mut Buffer, app: &App, layout: Layout) {
 fn status(buf: &mut Buffer, app: &App, layout: Layout) {
     let y = layout.bottom + 1;
     let room = layout.width - 2;
-    let filter = (app.filtering || !app.filter.is_empty()).then(|| {
-        let cursor = if app.filtering { "_" } else { "" };
-        format!("filter: {}{cursor}", app.filter)
-    });
+    let warning = fg(Color::Yellow).add_modifier(Modifier::BOLD);
 
-    if let Some(message) = &app.message {
-        put(
-            buf,
-            1,
-            y,
-            room,
-            &truncate_middle(message, usize::from(room)),
-            bold(),
-        );
-    } else if let Some(filter) = filter {
-        put(buf, 1, y, room, &filter, plain());
+    if app.filtering && app.message.is_none() {
+        let text = format!("filter: {}_", app.filter);
+        put(buf, 1, y, room, &text, plain());
+        return;
+    }
+    // A kept filter follows whatever else the line says.
+    let suffix = if app.filter.is_empty() || app.filtering {
+        String::new()
+    } else {
+        format!(" filter: {} (esc clears)", app.filter)
+    };
+    let suffix = truncate_middle(&suffix, usize::from(room));
+    let left_room = room.saturating_sub(width_of(&suffix));
+
+    let mut marked = false;
+    let (text, style) = if let Some(message) = &app.message {
+        (message.clone(), bold())
     } else if let Some(name) = app.fully_marked_group() {
         let text = format!("All copies of {name} are marked; none will be kept.");
-        put(
-            buf,
-            1,
-            y,
-            room,
-            &text,
-            fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        );
+        (text, warning)
     } else if app.marks.is_empty() {
-        let (long, short) = if app.scanning() {
+        let (long, short) = if app.view == View::Duplicates && app.stack.is_empty() {
+            let text = "Open a group and choose which copies to remove";
+            (text, text)
+        } else if app.scanning() {
             (
                 "Nothing marked. Press space on any row, even while the scan is running.",
                 "Nothing marked. Press space on any row.",
@@ -379,22 +387,33 @@ fn status(buf: &mut Buffer, app: &App, layout: Layout) {
                 "Nothing marked. Press space on a row to mark it.",
             )
         };
-        let text = if width_of(long) <= room { long } else { short };
-        put(buf, 1, y, room, text, dim());
+        let text = if width_of(long) <= left_room {
+            long
+        } else {
+            short
+        };
+        (text.to_string(), dim())
     } else {
-        let left = format!(
-            "Marked {}   {} will be freed",
+        marked = true;
+        let will = if app.config.dry_run { "would" } else { "will" };
+        let text = format!(
+            "Marked {}   {} {will} be freed",
             items_text(app.marks.len()),
             human_size(app.marked_size())
         );
-        let end = put(
-            buf,
-            1,
-            y,
-            room,
-            &left,
-            fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        );
+        (text, warning)
+    };
+    let text = truncate_middle(&text, usize::from(left_room));
+    let end = put(buf, 1, y, left_room, &text, style);
+    let end = put(
+        buf,
+        end,
+        y,
+        (room + 1).saturating_sub(end),
+        &suffix,
+        plain(),
+    );
+    if marked {
         let right = "x review & delete   u unmark all";
         let x = layout.width.saturating_sub(width_of(right) + 1);
         if x > end + 1 {
@@ -406,9 +425,9 @@ fn status(buf: &mut Buffer, app: &App, layout: Layout) {
 fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
     let dry = app.config.dry_run;
     let keys: &[(&str, &str)] = match &app.dialog {
-        Some(Dialog::Confirm {
+        Some(Dialog::Confirm(Review {
             permanent: false, ..
-        }) => {
+        })) => {
             if dry {
                 &[
                     ("enter", "run dry run"),
@@ -425,12 +444,12 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
                 ]
             }
         }
-        Some(Dialog::Confirm { .. }) => &[("delete", "type to confirm"), ("esc", "cancel")],
+        Some(Dialog::Confirm(_)) => &[("delete", "type to confirm"), ("esc", "cancel")],
         Some(Dialog::Removing { .. }) => &[],
         Some(Dialog::Result(_)) => &[("any key", "close")],
         None if app.help => &[("?", "close help"), ("esc", "close help"), ("q", "quit")],
         None if app.filtering => &[("enter", "keep filter"), ("esc", "clear filter")],
-        None => &[
+        None if layout.wide => &[
             ("↑↓/jk", "move"),
             ("←→/hl", "out/in"),
             ("1-7", "view"),
@@ -441,20 +460,31 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
             ("?", "help"),
             ("q", "quit"),
         ],
+        None => &[
+            ("↑↓", "move"),
+            ("←→", "out/in"),
+            ("1-7", "view"),
+            ("space", "mark"),
+            ("x", "review"),
+            ("/", "filter"),
+            ("s", "sort"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
     };
     let total: u16 = keys
         .iter()
         .map(|(key, what)| width_of(key) + width_of(what) + 3)
         .sum();
-    let narrow = total > layout.width + 1;
+    // The narrow line is a few columns too long for the smallest screens.
+    let crowded = total > layout.width + 1;
 
     let y = layout.height - 1;
     let mut x = 1;
     for &(key, what) in keys {
-        if narrow && (key == "/" || key == "s") {
+        if crowded && key == "s" {
             continue;
         }
-        let what = if narrow && key == "x" { "review" } else { what };
         x = spans(
             buf,
             x,
@@ -462,7 +492,7 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
             layout.width.saturating_sub(x),
             &[(key, bold()), (" ", plain()), (what, plain())],
         );
-        x += if app.help || matches!(app.dialog, Some(Dialog::Confirm { .. })) {
+        x += if app.help || matches!(app.dialog, Some(Dialog::Confirm(_))) {
             3
         } else {
             2
@@ -470,13 +500,5 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
         if x >= layout.width {
             break;
         }
-    }
-}
-
-/// The node behind a row, if it is not a duplicate group.
-pub(crate) fn key_is_node(key: Key) -> Option<crate::model::NodeId> {
-    match key {
-        Key::Node(id) => Some(id),
-        Key::Group(_) => None,
     }
 }

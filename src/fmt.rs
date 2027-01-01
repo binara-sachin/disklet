@@ -46,6 +46,12 @@ pub fn items_text(count: usize) -> String {
     format!("{} {noun}", human_count(count as u64))
 }
 
+/// `1 file`, `5 files`.
+pub fn files_text(count: u64) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("{} {noun}", human_count(count))
+}
+
 /// Formats a byte count with decimal units in at most 8 characters.
 pub fn human_size(bytes: u64) -> String {
     if bytes < 1000 {
@@ -172,8 +178,28 @@ pub fn truncate_keep_leaf(s: &str, width: usize) -> String {
             out.push_str(leaf);
             return out;
         }
+        // The leaf alone is too long; the slash stays to show there is a parent.
+        if let Some(room) = width.checked_sub(2) {
+            return format!("…/{}", truncate_middle(&leaf[1..], room));
+        }
     }
     truncate_middle(s, width)
+}
+
+/// Like [`truncate_keep_leaf`], but keeps the first three characters of the
+/// parent, to tell apart names that would otherwise be cut to the same text.
+pub fn truncate_keep_parent_start(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_string();
+    }
+    if let Some((parent, leaf)) = s.rsplit_once('/') {
+        let start: String = parent.chars().take(3).collect();
+        // The start, then `…/`.
+        if let Some(room) = width.checked_sub(start.width() + 2).filter(|&r| r > 0) {
+            return format!("{start}…/{}", truncate_middle(leaf, room));
+        }
+    }
+    truncate_keep_leaf(s, width)
 }
 
 /// Renders a horizontal eighth-block bar exactly `cells` columns wide.
@@ -264,7 +290,21 @@ mod tests {
             "websh…/node_modules"
         );
         assert_eq!(truncate_keep_leaf("abcdefgh", 5), "ab…gh");
-        assert_eq!(truncate_keep_leaf("a/abcdefgh", 5).width(), 5);
+        assert_eq!(truncate_keep_leaf("a/abcdefgh", 5), "…/a…h");
+        assert_eq!(truncate_keep_leaf("parent/leaf", 6), "…/leaf");
+    }
+
+    #[test]
+    fn truncation_keeping_the_parent_start() {
+        let cut = truncate_keep_parent_start;
+        assert_eq!(
+            cut("Downloads/photos-backup.zip", 23),
+            "Dow…/photos-backup.zip"
+        );
+        assert_eq!(cut("Documents/photos-backup.zip", 12), "Doc…/pho…zip");
+        assert_eq!(cut("a/b", 10), "a/b");
+        assert_eq!(cut("abcdefgh", 5), "ab…gh");
+        assert!(cut("Downloads/photos.zip", 4).width() <= 4);
     }
 
     #[test]

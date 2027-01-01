@@ -261,7 +261,7 @@ fn marks_absorb_and_are_inherited() {
     assert_has(&status(&mut app), "Already marked as part of media");
     assert_has(&screen(&mut app), "[x] small.bin");
     key(&mut app, 'u');
-    assert_has(&status(&mut app), "Nothing marked.");
+    assert_has(&status(&mut app), "Unmarked 1 item");
 }
 
 #[test]
@@ -271,9 +271,12 @@ fn protected_rows_cannot_be_marked() {
     select(&mut app, "Documents");
     let text = screen(&mut app);
     assert_has(&text, " -  Documents");
-    assert_has(&text, "- protected: can't be marked");
+    assert_has(&text, "Protected: a standard folder in");
     key(&mut app, ' ');
-    assert_has(&status(&mut app), "Can't mark Documents: protected");
+    assert_has(
+        &status(&mut app),
+        "Can't mark Documents: it is a standard folder in your home. Open it to mark items inside.",
+    );
 
     select(&mut app, "Library");
     press(&mut app, KeyCode::Right);
@@ -281,7 +284,10 @@ fn protected_rows_cannot_be_marked() {
     press(&mut app, KeyCode::Right);
     assert_has(&screen(&mut app), " -  app.plist");
     key(&mut app, ' ');
-    assert_has(&status(&mut app), "Can't mark app.plist: protected");
+    assert_has(
+        &status(&mut app),
+        "Can't mark app.plist: it is application settings.",
+    );
     key(&mut app, 'x');
     assert_has(&status(&mut app), "Nothing marked.");
 }
@@ -387,7 +393,10 @@ fn escape_cancels_the_review() {
             key(&mut app, 'D');
         }
         press(&mut app, KeyCode::Esc);
-        assert!(!screen(&mut app).contains("1 item to Trash"));
+        let text = screen(&mut app);
+        for gone in ["to confirm", "1 item to Trash", "1 item permanently"] {
+            assert!(!text.contains(gone), "{gone}:\n{text}");
+        }
         assert_has(&status(&mut app), "Marked 1 item ");
     }
     assert!(f.home.join("media/clip.bin").exists());
@@ -435,6 +444,12 @@ fn duplicates_are_grouped_and_copies_listed() {
     assert_has(
         &status(&mut app),
         "Open the group and choose which copies to remove",
+    );
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Up);
+    assert_has(
+        &status(&mut app),
+        "Open a group and choose which copies to remove",
     );
     press(&mut app, KeyCode::Right);
     let text = screen(&mut app);
@@ -661,4 +676,249 @@ fn a_duplicate_changed_since_comparing_is_unmarked() {
     );
     assert!(!screen(&mut app).contains("to Trash"));
     assert!(f.home.join("a/copy.bin").exists());
+}
+
+fn modified(app: &mut App, c: char, modifiers: KeyModifiers) {
+    app.on_key(KeyEvent::new(KeyCode::Char(c), modifiers));
+}
+
+#[test]
+fn only_control_c_quits_among_modified_keys() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    modified(&mut app, 'c', KeyModifiers::ALT);
+    assert!(!app.should_quit());
+    modified(&mut app, 'c', KeyModifiers::CONTROL);
+    assert!(app.should_quit());
+}
+
+#[test]
+fn rescanning_reads_the_folder_again_and_drops_marks_inside() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "project");
+    press(&mut app, KeyCode::Right);
+    select(&mut app, "node_modules");
+    key(&mut app, ' ');
+    press(&mut app, KeyCode::Left);
+    select(&mut app, "project");
+    let before = app.tree().node(app.tree().root()).size;
+    f.file("project/added.bin", 500_000, 8);
+    key(&mut app, 'r');
+    assert_has(
+        &status(&mut app),
+        "Rescanning project; 1 marked item inside it was unmarked",
+    );
+    assert_has(screen(&mut app).lines().next().unwrap(), "rescanning…");
+    settle(&mut app);
+    let total = app.tree().node(app.tree().root()).size;
+    assert!(total > before);
+    let header = screen(&mut app).lines().next().unwrap().to_string();
+    assert_has(&header, &human_size(total));
+    assert_has(&header, "scanned in");
+    key(&mut app, 'x');
+    assert_has(&status(&mut app), "Nothing marked.");
+
+    select(&mut app, "media");
+    press(&mut app, KeyCode::Right);
+    key(&mut app, 'r');
+    assert_has(&status(&mut app), "Only folders can be rescanned");
+}
+
+#[test]
+fn an_item_already_gone_leaves_the_list_and_the_count() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    std::fs::remove_dir_all(f.home.join("media")).unwrap();
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let text = screen(&mut app);
+    assert!(!text.contains("media"), "{text}");
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+/// Removes the item, then takes the removal thread down.
+struct Crashing;
+
+impl Remover for Crashing {
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir_all(path)?;
+        panic!("removal thread stopped on purpose");
+    }
+    fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+        self.trash(path)
+    }
+}
+
+#[test]
+fn a_removal_that_stops_without_a_report_leaves_no_stale_rows() {
+    let f = Fixture::standard();
+    let mut app = f.app(Arc::new(Crashing));
+    settle(&mut app);
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let text = screen(&mut app);
+    assert_has(&text, "Removal stopped unexpectedly");
+    assert!(!text.contains("[x] media"), "{text}");
+    assert!(!text.contains("[ ] media"), "{text}");
+}
+
+/// A scanned app showing the copies of one duplicate group.
+fn opened_group(f: &Fixture) -> App {
+    let mut app = f.scanned();
+    app.set_duplicate_min_size(1);
+    key(&mut app, '6');
+    settle(&mut app);
+    press(&mut app, KeyCode::Right);
+    app
+}
+
+#[test]
+fn the_review_warns_when_no_copy_is_kept() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    let mut app = opened_group(&f);
+    key(&mut app, ' ');
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    let text = screen(&mut app);
+    assert_has(
+        &text,
+        "!!  All copies of copy.bin are marked. No copy will be kept.",
+    );
+    assert!(!text.contains("none protected"), "{text}");
+}
+
+#[test]
+fn duplicates_are_unmarked_when_the_kept_copy_changed() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    // Before the review opens, and between the review and confirming.
+    for while_reviewing in [false, true] {
+        f.file("a/copy.bin", 20_000, 7);
+        f.file("b/copy.bin", 20_000, 7);
+        let mut app = opened_group(&f);
+        select(&mut app, "a");
+        key(&mut app, ' ');
+        if while_reviewing {
+            key(&mut app, 'x');
+            f.file("b/copy.bin", 30_000, 9);
+            press(&mut app, KeyCode::Enter);
+        } else {
+            f.file("b/copy.bin", 30_000, 9);
+            key(&mut app, 'x');
+        }
+        assert!(!app.is_busy());
+        assert_has(
+            &status(&mut app),
+            "The copy of copy.bin being kept changed; its duplicates were unmarked",
+        );
+        assert!(!screen(&mut app).contains("to Trash"));
+    }
+}
+
+#[test]
+fn copies_with_different_names_show_them() {
+    let f = Fixture::new();
+    f.file("a/one.bin", 20_000, 7);
+    f.file("b/two.bin", 20_000, 7);
+    f.file("c/two.bin", 20_000, 7);
+    let mut app = f.scanned();
+    app.set_duplicate_min_size(1);
+    key(&mut app, '6');
+    settle(&mut app);
+    assert_has(&screen(&mut app), "two.bin  ×3");
+    press(&mut app, KeyCode::Right);
+    let text = screen(&mut app);
+    for label in ["a/one.bin", "b/two.bin", "c/two.bin"] {
+        assert_has(&text, &format!("[ ] {label}"));
+    }
+}
+
+#[test]
+fn help_keeps_keys_apart_from_descriptions() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    key(&mut app, '?');
+    let text = screen_at(&mut app, 80, 24);
+    for row in [
+        "PgUp/PgDn  Move a page",
+        "↑ ↓   k j  Move in the column",
+        "tab        Next view",
+        "Cancel, nothing is removed",
+        "-          protected or unknown",
+        "contents: can't be marked",
+        "Quit, nothing is removed",
+    ] {
+        assert_has(&text, row);
+    }
+}
+
+#[test]
+fn a_kept_filter_does_not_hide_the_marked_summary() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    key(&mut app, '/');
+    key(&mut app, 'm');
+    press(&mut app, KeyCode::Enter);
+    let line = status(&mut app);
+    assert_has(&line, "Marked 1 item ");
+    assert_has(&line, "filter: m (esc clears)");
+}
+
+#[test]
+fn the_duplicates_view_says_how_to_start() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    assert_has(&screen(&mut app), "press 6");
+}
+
+#[test]
+fn the_review_list_scrolls() {
+    let f = Fixture::new();
+    for i in 0..30 {
+        f.file(&format!("file{i:02}.bin"), 1_000 * (40 - i), 1);
+    }
+    let mut app = f.scanned();
+    screen(&mut app);
+    for _ in 0..30 {
+        key(&mut app, ' ');
+    }
+    key(&mut app, 'x');
+    let text = screen(&mut app);
+    assert_has(&text, "~/file00.bin");
+    assert_has(&text, "more");
+    assert_has(&text, "↑↓  scroll");
+    assert!(!text.contains("above"), "{text}");
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app);
+    assert_has(&text, "… 2 above");
+    assert!(!text.contains("~/file00.bin"), "{text}");
+    for _ in 0..40 {
+        key(&mut app, 'j');
+    }
+    let text = screen(&mut app);
+    assert_has(&text, "~/file29.bin");
+    assert!(!text.contains(" more"), "{text}");
+    // Arrows still scroll while the word is typed.
+    key(&mut app, 'D');
+    for _ in 0..40 {
+        press(&mut app, KeyCode::Up);
+    }
+    let text = screen(&mut app);
+    assert_has(&text, "~/file00.bin");
+    assert_has(&text, "↑↓ scroll");
 }

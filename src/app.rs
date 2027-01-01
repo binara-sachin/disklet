@@ -1,7 +1,7 @@
 //! The UI state machine. No terminal I/O happens here.
 
-use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::classify::{Category, Classifier, ClassifyConfig};
 use crate::delete::{self, Method, Outcome, Plan, PlanItem, Remover, Report};
 use crate::dupes::{self, DupeEvent, Group};
-use crate::fmt::display_name;
+use crate::fmt::{display_name, items_text, strip_verbatim};
 use crate::model::{NodeId, Tree};
 use crate::safety::{Refusal, SafetyContext};
 use crate::scan::{unix_secs, EntryKind, ScanEvent, ScanOptions, Scanner};
@@ -99,6 +99,42 @@ pub(crate) enum Key {
     Group(usize),
 }
 
+impl Key {
+    /// The node behind a row, if it is not a duplicate group.
+    pub(crate) fn node(self) -> Option<NodeId> {
+        match self {
+            Key::Node(id) => Some(id),
+            Key::Group(_) => None,
+        }
+    }
+}
+
+/// The safety rule's reason for the home folders whose contents can still be removed.
+const STANDARD_FOLDER: &str = "a standard folder in your home";
+
+/// What to do about a refused folder, when there is a way around it.
+pub(crate) fn open_hint(refusal: &Refusal) -> &'static str {
+    match refusal {
+        Refusal::Protected(STANDARD_FOLDER) => " Open it to mark items inside.",
+        _ => "",
+    }
+}
+
+/// Why `name` cannot be marked, as a sentence.
+fn refusal_message(name: &str, refusal: &Refusal) -> String {
+    let Refusal::Protected(reason) = refusal else {
+        return format!("Can't mark {name}: {refusal}");
+    };
+    // Some reasons need a word to read as part of the sentence.
+    let phrase = match *reason {
+        "system folder" => "it is a system folder".to_string(),
+        "filesystem root" => "it is the filesystem root".to_string(),
+        "contains your home folder" => format!("it {reason}"),
+        _ => format!("it is {reason}"),
+    };
+    format!("Can't mark {name}: {phrase}.{}", open_hint(refusal))
+}
+
 /// One row of the middle column.
 pub(crate) struct Row {
     pub key: Key,
@@ -118,7 +154,7 @@ impl Sort {
         match self {
             Sort::Size => "size",
             Sort::Name => "name",
-            Sort::Used => "last used",
+            Sort::Used => "last used, oldest first",
         }
     }
 }
@@ -138,17 +174,38 @@ pub(crate) enum Removal {
     Finished(Report),
 }
 
+/// The review shown before removal.
+pub(crate) struct Review {
+    pub permanent: bool,
+    pub typed: String,
+    /// Items that failed the safety check when the dialog opened.
+    pub refused: usize,
+    /// What will be removed.
+    pub plan: Plan,
+    /// First item listed.
+    pub scroll: usize,
+    /// Largest useful `scroll`, maintained by the renderer.
+    pub max_scroll: usize,
+}
+
+impl Review {
+    // Position 1 is skipped: the "above" line would hide as much as it reveals.
+    fn scroll_up(&mut self) {
+        self.scroll = if self.scroll <= 2 { 0 } else { self.scroll - 1 };
+    }
+
+    fn scroll_down(&mut self) {
+        let next = if self.scroll == 0 { 2 } else { self.scroll + 1 };
+        self.scroll = next.min(self.max_scroll);
+    }
+}
+
 pub(crate) enum Dialog {
-    /// Review before removal.
-    Confirm {
-        permanent: bool,
-        typed: String,
-        /// Items that failed the safety check when the dialog opened.
-        refused: usize,
-    },
+    Confirm(Review),
     Removing {
         rx: Receiver<Removal>,
-        ids: Vec<(PathBuf, NodeId)>,
+        /// The items of the plan.
+        ids: Vec<NodeId>,
         done: usize,
         total: usize,
         dry_run: bool,
@@ -165,7 +222,8 @@ pub struct App {
     pub(crate) tree: Tree,
     walks: usize,
     started: Instant,
-    pub(crate) scan_time: Duration,
+    /// How long the first walk of the whole tree took, once it finished.
+    scan_time: Option<Duration>,
     pub(crate) reading: Option<NodeId>,
     pub(crate) view: View,
     pub(crate) stack: Vec<Key>,
@@ -212,12 +270,12 @@ fn reveal(path: &Path) {
 
     let mut command;
     if cfg!(target_os = "macos") {
-        command = Command::new("open");
+        command = Command::new("/usr/bin/open");
         command.arg("-R").arg(path);
     } else if cfg!(windows) {
         command = Command::new("explorer");
         let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(path);
+        arg.push(strip_verbatim(path.to_path_buf()));
         command.arg(arg);
     } else {
         command = Command::new("xdg-open");
@@ -250,7 +308,7 @@ impl App {
             tree,
             walks: 1,
             started: Instant::now(),
-            scan_time: Duration::ZERO,
+            scan_time: None,
             reading: None,
             view: View::Folders,
             stack: Vec::new(),
@@ -294,6 +352,11 @@ impl App {
 
     fn toggle_dry_run(&mut self) {
         self.config.dry_run = self.dry_run_locked || !self.config.dry_run;
+        self.message = Some(if self.config.dry_run {
+            "Dry run on: nothing will be removed.".into()
+        } else {
+            "Dry run off: confirming will really remove items.".into()
+        });
     }
 
     /// The scanned tree.
@@ -317,20 +380,27 @@ impl App {
         self.walks > 0
     }
 
+    /// True while a folder is read again after the first scan.
+    pub(crate) fn rescanning(&self) -> bool {
+        self.scanning() && self.scan_time.is_some()
+    }
+
+    /// Duration of the first scan, running or finished.
     pub(crate) fn elapsed(&self) -> Duration {
-        if self.scanning() {
-            self.started.elapsed()
-        } else {
-            self.scan_time
-        }
+        self.scan_time.unwrap_or_else(|| self.started.elapsed())
     }
 
     /// Applies pending events for about `budget`; returns true if anything changed.
     pub fn pump(&mut self, budget: Duration) -> bool {
-        let mut changed = self.pump_scan(budget);
+        let scanned = self.pump_scan(budget);
+        let mut changed = scanned;
         changed |= self.pump_dupes();
         changed |= self.pump_removal();
-        changed |= self.start_queued_rescan();
+        let rescanned = self.start_queued_rescan();
+        changed |= rescanned;
+        if scanned || rescanned {
+            self.refresh_plan();
+        }
         if self.dirty
             && (!self.scanning()
                 || self.rows.is_empty()
@@ -357,7 +427,7 @@ impl App {
                 ScanEvent::Finished { .. } => {
                     self.walks = self.walks.saturating_sub(1);
                     if self.walks == 0 {
-                        self.scan_time = self.started.elapsed();
+                        self.scan_time.get_or_insert_with(|| self.started.elapsed());
                         self.disk = disk_space(self.tree.root_path());
                         self.start_dupes();
                     }
@@ -432,50 +502,60 @@ impl App {
                     *done = n;
                     changed = true;
                 }
-                Ok(Removal::Finished(report)) => break report,
+                Ok(Removal::Finished(report)) => break Some(report),
                 Err(TryRecvError::Empty) => return changed,
-                Err(TryRecvError::Disconnected) => {
-                    self.dialog = None;
-                    self.message = Some("Removal stopped unexpectedly".into());
-                    return true;
-                }
+                Err(TryRecvError::Disconnected) => break None,
             }
         };
-        let Some(Dialog::Removing { ids, .. }) = self.dialog.take() else {
+        let Some(Dialog::Removing { ids, dry_run, .. }) = self.dialog.take() else {
+            return true;
+        };
+        let Some(report) = report else {
+            // Any of the items may be gone, in part or in full.
+            if !dry_run {
+                for id in ids {
+                    self.reconcile_failed(id);
+                }
+                self.after_removal();
+            }
+            self.message = Some("Removal stopped unexpectedly".into());
             return true;
         };
         if !report.dry_run {
             for result in &report.results {
-                let path = &result.item.path;
-                let Some(&(_, id)) = ids.iter().find(|(p, _)| p == path) else {
-                    continue;
-                };
+                let id = NodeId(result.id);
                 match result.outcome {
-                    Outcome::Removed => {
-                        self.scanner.forget(path);
+                    Outcome::Removed | Outcome::Refused(Refusal::Missing) => {
+                        self.scanner.forget(&result.item.path);
                         self.tree.remove(id);
                         self.marks.remove(&id);
                     }
-                    // Part of it may be gone, so what is shown has to be read again.
-                    Outcome::Failed(_) => {
-                        self.marks.remove(&id);
-                        match path.symlink_metadata() {
-                            Err(_) => self.tree.remove(id),
-                            Ok(meta) if meta.is_dir() => self.rescans.push(id),
-                            Ok(_) => {}
-                        }
-                    }
+                    Outcome::Failed(_) => self.reconcile_failed(id),
                     Outcome::WouldRemove | Outcome::Refused(_) => {}
                 }
             }
-            let tree = &self.tree;
-            self.marks.retain(|&id| !tree.node(id).removed);
-            self.disk = disk_space(self.tree.root_path());
-            self.trim_stack();
-            self.rebuild();
+            self.after_removal();
         }
         self.dialog = Some(Dialog::Result(report));
         true
+    }
+
+    /// Part of a failed item may be gone, so what is shown has to be read again.
+    fn reconcile_failed(&mut self, id: NodeId) {
+        self.marks.remove(&id);
+        match self.tree.path(id).symlink_metadata() {
+            Err(_) => self.tree.remove(id),
+            Ok(meta) if meta.is_dir() => self.rescans.push(id),
+            Ok(_) => {}
+        }
+    }
+
+    fn after_removal(&mut self) {
+        let tree = &self.tree;
+        self.marks.retain(|&id| !tree.node(id).removed);
+        self.disk = disk_space(self.tree.root_path());
+        self.trim_stack();
+        self.rebuild();
     }
 
     /// Leaves any opened level that no longer exists.
@@ -523,15 +603,60 @@ impl App {
         )
     }
 
+    /// The most common file name among `copies`; ties go to the first by name.
+    pub(crate) fn group_name(&self, copies: &[NodeId]) -> String {
+        let mut counts = BTreeMap::new();
+        for &id in copies {
+            *counts
+                .entry(display_name(&self.tree.node(id).name))
+                .or_insert(0_usize) += 1;
+        }
+        counts
+            .into_iter()
+            .min_by_key(|&(_, count)| Reverse(count))
+            .map_or_else(String::new, |(name, _)| name)
+    }
+
+    /// The copies of group `index`, each labelled by what tells it apart: the
+    /// folder it is in, plus its file name when the names differ.
+    pub(crate) fn copy_labels(&self, index: usize) -> Vec<(NodeId, String)> {
+        let copies = self.copies(index);
+        let mixed = copies
+            .windows(2)
+            .any(|w| self.tree.node(w[0]).name != self.tree.node(w[1]).name);
+        copies
+            .into_iter()
+            .map(|id| {
+                let path = self.tree.path(id);
+                let relative = path.strip_prefix(self.tree.root_path()).unwrap_or(&path);
+                let label = match relative.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
+                        let folder = display_name(parent.as_os_str());
+                        if mixed {
+                            format!("{folder}/{}", display_name(&self.tree.node(id).name))
+                        } else {
+                            folder
+                        }
+                    }
+                    _ => display_name(relative.as_os_str()),
+                };
+                (id, label)
+            })
+            .collect()
+    }
+
     /// Name of a group whose every copy is marked.
     pub(crate) fn fully_marked_group(&self) -> Option<String> {
         let Dupes::Done(groups) = &self.dupes else {
             return None;
         };
+        if self.marks.is_empty() {
+            return None;
+        }
         (0..groups.len()).find_map(|i| {
             let copies = self.copies(i);
             let all = copies.len() > 1 && copies.iter().all(|&id| self.is_marked(id));
-            all.then(|| display_name(&self.tree.node(copies[0]).name))
+            all.then(|| self.group_name(&copies))
         })
     }
 
@@ -540,25 +665,11 @@ impl App {
     }
 
     pub(crate) fn marked_ancestor(&self, id: NodeId) -> Option<NodeId> {
-        let mut up = self.tree.node(id).parent;
-        while let Some(parent) = up {
-            if self.marks.contains(&parent) {
-                return Some(parent);
-            }
-            up = self.tree.node(parent).parent;
-        }
-        None
+        self.tree.ancestors(id).find(|up| self.marks.contains(up))
     }
 
     fn is_inside(&self, id: NodeId, ancestor: NodeId) -> bool {
-        let mut up = self.tree.node(id).parent;
-        while let Some(parent) = up {
-            if parent == ancestor {
-                return true;
-            }
-            up = self.tree.node(parent).parent;
-        }
-        false
+        self.tree.ancestors(id).any(|up| up == ancestor)
     }
 
     pub(crate) fn refusal(&self, id: NodeId) -> Option<Refusal> {
@@ -604,12 +715,9 @@ impl App {
         match self.stack.last() {
             Some(&Key::Node(id)) => children(id),
             Some(&Key::Group(g)) => self
-                .copies(g)
+                .copy_labels(g)
                 .into_iter()
-                .map(|id| {
-                    let path = self.tree.path(id);
-                    self.node_row(id, copy_label(&path, self.tree.root_path()))
-                })
+                .map(|(id, label)| self.node_row(id, label))
                 .collect(),
             None => match self.view {
                 View::Folders => children(self.tree.root()),
@@ -643,27 +751,27 @@ impl App {
                 let copies = self.copies(i);
                 (copies.len() > 1).then(|| Row {
                     key: Key::Group(i),
-                    label: format!(
-                        "{}  ×{}",
-                        display_name(&self.tree.node(copies[0]).name),
-                        copies.len()
-                    ),
+                    label: format!("{}  ×{}", self.group_name(&copies), copies.len()),
                     size: group.file_len * (copies.len() as u64 - 1),
                 })
             })
             .collect()
     }
 
-    fn compare(&self, a: &Row, b: &Row) -> Ordering {
-        let used = |row: &Row| match row.key {
-            Key::Node(id) => self.last_used(id),
-            Key::Group(g) => self.copies(g).first().map_or(0, |&id| self.last_used(id)),
+    fn sort_rows(&self, rows: &mut [Row]) {
+        let used = |key: Key| {
+            let id = match key {
+                Key::Node(id) => Some(id),
+                Key::Group(g) => self.copies(g).first().copied(),
+            };
+            id.map_or(0, |id| self.last_used(id))
         };
-        let name = |a: &Row, b: &Row| a.label.to_lowercase().cmp(&b.label.to_lowercase());
         match self.sort {
-            Sort::Size => b.size.cmp(&a.size).then_with(|| name(a, b)),
-            Sort::Name => name(a, b),
-            Sort::Used => used(a).cmp(&used(b)).then_with(|| name(a, b)),
+            Sort::Size => {
+                rows.sort_by_cached_key(|r| (Reverse(r.size), r.label.to_lowercase()));
+            }
+            Sort::Name => rows.sort_by_cached_key(|r| r.label.to_lowercase()),
+            Sort::Used => rows.sort_by_cached_key(|r| (used(r.key), r.label.to_lowercase())),
         }
     }
 
@@ -674,7 +782,7 @@ impl App {
             let needle = self.filter.to_lowercase();
             rows.retain(|r| r.label.to_lowercase().contains(&needle));
         }
-        rows.sort_by(|a, b| self.compare(a, b));
+        self.sort_rows(&mut rows);
         self.rows = rows;
         let found = self
             .anchor
@@ -698,10 +806,7 @@ impl App {
     }
 
     fn current_node(&self) -> Option<NodeId> {
-        match self.current()?.key {
-            Key::Node(id) => Some(id),
-            Key::Group(_) => None,
-        }
+        self.current()?.key.node()
     }
 
     /// Starts a level (or view) afresh.
@@ -758,7 +863,7 @@ impl App {
         }
         if !self.marks.remove(&id) {
             if let Some(refusal) = self.refusal(id) {
-                self.message = Some(format!("Can't mark {name}: {refusal}"));
+                self.message = Some(refusal_message(&name, &refusal));
                 return;
             }
             if self.tree.has_unknown(id) {
@@ -796,7 +901,7 @@ impl App {
     }
 
     /// The plan for the marked items as they are now.
-    pub(crate) fn plan(&self, method: Method) -> Plan {
+    fn plan(&self, method: Method) -> Plan {
         let items = self
             .marks
             .iter()
@@ -812,6 +917,21 @@ impl App {
             })
             .collect();
         Plan::new(items, method, self.config.dry_run)
+    }
+
+    /// Brings an open review up to date with a tree that is still being read.
+    fn refresh_plan(&mut self) {
+        if !matches!(self.dialog, Some(Dialog::Confirm(_))) {
+            return;
+        }
+        if self.marks.is_empty() {
+            self.dialog = None;
+            return;
+        }
+        let plan = self.plan(Method::Trash);
+        if let Some(Dialog::Confirm(review)) = &mut self.dialog {
+            review.plan = plan;
+        }
     }
 
     /// Marked items whose size is not final yet; removal waits for them.
@@ -838,34 +958,61 @@ impl App {
         }
     }
 
-    /// Unmarks duplicate copies that no longer match what was compared.
+    /// Unmarks duplicate copies that no longer match what was compared, and all
+    /// marked copies of a group if none of the ones being kept still matches.
     fn drop_changed_duplicates(&mut self) {
         let Dupes::Done(groups) = &self.dupes else {
             return;
         };
-        let changed: Vec<NodeId> = groups
-            .iter()
-            .flat_map(|group| group.ids.iter().map(|&id| (id, group.file_len)))
-            .filter(|&(id, len)| {
-                self.marks.contains(&id)
-                    && !self.tree.path(id).symlink_metadata().is_ok_and(|meta| {
-                        meta.is_file()
-                            && meta.len() == len
-                            && unix_secs(meta.modified()) == self.tree.node(id).mtime
-                    })
-            })
-            .map(|(id, _)| id)
-            .collect();
-        for &id in &changed {
+        let mut unmark = Vec::new();
+        let mut message = None;
+        for (index, group) in groups.iter().enumerate() {
+            let copies = self.copies(index);
+            let unchanged = |id: NodeId| {
+                self.tree.path(id).symlink_metadata().is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta.len() == group.file_len
+                        && unix_secs(meta.modified()) == self.tree.node(id).mtime
+                })
+            };
+            let marked: Vec<NodeId> = copies
+                .iter()
+                .copied()
+                .filter(|id| self.marks.contains(id))
+                .collect();
+            if marked.is_empty() {
+                continue;
+            }
+            let (same, changed): (Vec<NodeId>, Vec<NodeId>) =
+                marked.into_iter().partition(|&id| unchanged(id));
+            for &id in &changed {
+                let name = display_name(&self.tree.node(id).name);
+                message = Some(format!(
+                    "{name} changed since it was compared and was unmarked"
+                ));
+            }
+            let kept: Vec<NodeId> = copies
+                .iter()
+                .copied()
+                .filter(|&id| changed.contains(&id) || !self.is_marked(id))
+                .collect();
+            unmark.extend(changed);
+            if !same.is_empty() && !kept.is_empty() && !kept.iter().any(|&id| unchanged(id)) {
+                let name = self.group_name(&copies);
+                message = Some(format!(
+                    "The copy of {name} being kept changed; its duplicates were unmarked"
+                ));
+                unmark.extend(same);
+            }
+        }
+        if unmark.is_empty() {
+            return;
+        }
+        for id in unmark {
             self.marks.remove(&id);
-            let name = display_name(&self.tree.node(id).name);
-            self.message = Some(format!(
-                "{name} changed since it was compared and was unmarked"
-            ));
         }
-        if !changed.is_empty() {
-            self.rebuild();
-        }
+        self.message = message;
+        self.rebuild();
     }
 
     fn review(&mut self) {
@@ -878,37 +1025,45 @@ impl App {
         if self.marks.is_empty() {
             return;
         }
-        let refused = self
-            .plan(Method::Trash)
+        let plan = self.plan(Method::Trash);
+        let refused = plan
             .items
             .iter()
             .filter(|item| self.safety.check(&item.path).is_err())
             .count();
-        self.dialog = Some(Dialog::Confirm {
+        self.dialog = Some(Dialog::Confirm(Review {
             permanent: false,
             typed: String::new(),
             refused,
-        });
+            plan,
+            scroll: 0,
+            max_scroll: 0,
+        }));
     }
 
     fn execute(&mut self, method: Method) {
+        let Some(Dialog::Confirm(review)) = self.dialog.take() else {
+            return;
+        };
+        let mut plan = review.plan;
+        let before = self.marks.len();
+        self.drop_changed_duplicates();
         self.drop_unknown_marks();
         if self.marks.is_empty() {
-            self.dialog = None;
             return;
         }
-        let plan = self.plan(method);
-        let ids = self
-            .marks
-            .iter()
-            .map(|&id| (self.tree.path(id), id))
-            .collect();
+        if self.marks.len() != before {
+            plan = self.plan(method);
+        }
+        // Both may have been chosen after the review opened.
+        plan.method = method;
+        plan.dry_run = self.config.dry_run;
         let (tx, rx) = crossbeam_channel::unbounded();
         let safety = self.safety.clone();
         let remover = Arc::clone(&self.config.remover);
         self.dialog = Some(Dialog::Removing {
             rx,
-            ids,
+            ids: plan.items.iter().map(|item| NodeId(item.id)).collect(),
             done: 0,
             total: plan.items.len(),
             dry_run: plan.dry_run,
@@ -922,12 +1077,15 @@ impl App {
     }
 
     fn rescan(&mut self) {
-        let Some(id) = self.current_node() else {
+        let Some(row) = self.current() else { return };
+        let dir = row
+            .key
+            .node()
+            .filter(|&id| self.tree.node(id).kind == EntryKind::Dir);
+        let Some(id) = dir else {
+            self.message = Some("Only folders can be rescanned".into());
             return;
         };
-        if self.tree.node(id).kind != EntryKind::Dir {
-            return;
-        }
         if self.scanning() || !self.scanner.is_idle() {
             self.message = Some("Wait for the scan to finish".into());
             return;
@@ -957,6 +1115,15 @@ impl App {
             .copied()
             .filter(|&m| self.is_inside(m, id))
             .collect();
+        if !inside.is_empty() {
+            let name = display_name(&self.tree.node(id).name);
+            let were = if inside.len() == 1 {
+                "1 marked item inside it was".to_string()
+            } else {
+                format!("{} marked items inside it were", inside.len())
+            };
+            self.message = Some(format!("Rescanning {name}; {were} unmarked"));
+        }
         for mark in inside {
             self.marks.remove(&mark);
         }
@@ -967,7 +1134,6 @@ impl App {
         self.cancel_dupes.store(true, Atomic::Relaxed);
         self.cancel_dupes = Arc::new(AtomicBool::new(false));
         self.dupes = Dupes::NotStarted;
-        self.started = Instant::now();
         self.anchor = Some(Key::Node(id));
         self.trim_stack();
         self.rebuild();
@@ -975,13 +1141,15 @@ impl App {
 
     /// Handles one key press.
     pub fn on_key(&mut self, key: KeyEvent) {
-        let ctrl = key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if ctrl {
+        let mods = key.modifiers;
+        if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) {
             if key.code == KeyCode::Char('c') {
                 self.quit();
             }
+            return;
+        }
+        // Ctrl+Alt (AltGr) falls through as a character.
+        if mods == KeyModifiers::ALT {
             return;
         }
         if matches!(self.dialog, Some(Dialog::Removing { .. })) {
@@ -1012,25 +1180,27 @@ impl App {
     fn dialog_key(&mut self, code: KeyCode) {
         let unfinished = self.unfinished_marks() > 0;
         match &mut self.dialog {
-            Some(Dialog::Confirm {
-                permanent: true,
-                typed,
-                ..
-            }) => match code {
+            Some(Dialog::Confirm(review)) => match code {
                 KeyCode::Esc => self.dialog = None,
-                KeyCode::Backspace => {
-                    typed.pop();
+                KeyCode::Up => review.scroll_up(),
+                KeyCode::Down => review.scroll_down(),
+                KeyCode::Backspace if review.permanent => {
+                    review.typed.pop();
                 }
-                KeyCode::Char(c) if "delete".starts_with(&format!("{typed}{c}")) => typed.push(c),
-                KeyCode::Enter if typed == "delete" && !unfinished => {
-                    self.execute(Method::Permanent)
+                KeyCode::Char(c) if review.permanent => {
+                    if "delete".starts_with(&format!("{}{c}", review.typed)) {
+                        review.typed.push(c);
+                    }
                 }
-                _ => {}
-            },
-            Some(Dialog::Confirm { permanent, .. }) => match code {
-                KeyCode::Esc => self.dialog = None,
+                KeyCode::Enter if review.permanent => {
+                    if review.typed == "delete" && !unfinished {
+                        self.execute(Method::Permanent);
+                    }
+                }
+                KeyCode::Char('k') => review.scroll_up(),
+                KeyCode::Char('j') => review.scroll_down(),
                 KeyCode::Char('n') => self.toggle_dry_run(),
-                KeyCode::Char('D') if !unfinished => *permanent = true,
+                KeyCode::Char('D') if !unfinished => review.permanent = true,
                 KeyCode::Enter if !unfinished => self.execute(Method::Trash),
                 _ => {}
             },
@@ -1078,6 +1248,9 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => self.back(),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('u') => {
+                if !self.marks.is_empty() {
+                    self.message = Some(format!("Unmarked {}", items_text(self.marks.len())));
+                }
                 self.marks.clear();
                 self.rebuild();
             }
@@ -1093,6 +1266,7 @@ impl App {
                     Sort::Name => Sort::Used,
                     Sort::Used => Sort::Size,
                 };
+                self.message = Some(format!("Sorted by {}", self.sort.label()));
                 self.move_to(self.cursor);
                 self.rebuild();
             }
@@ -1113,16 +1287,5 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.cancel_dupes.store(true, Atomic::Relaxed);
-    }
-}
-
-/// Label for one copy in a duplicate group: the folder it is in, relative to the root.
-///
-/// The group row already shows the file name, so the folder is what tells copies apart.
-pub(crate) fn copy_label(path: &std::path::Path, root: &std::path::Path) -> String {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    match relative.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => display_name(parent.as_os_str()),
-        _ => display_name(relative.as_os_str()),
     }
 }

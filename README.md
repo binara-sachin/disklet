@@ -80,12 +80,13 @@ The left column lists seven views. The middle column is where you are. The right
 | `↑` `↓` / `k` `j` | Move |
 | `→` / `l` / `enter` | Open the folder |
 | `←` / `h` | Back to the parent |
-| `g` / `G` | First / last row |
+| `PgUp` / `PgDn` | Move a page |
+| `g` / `G`, `Home` / `End` | First / last row |
 | `1` to `7`, `tab` | Switch view |
 | `space` | Mark or unmark |
 | `x` | Review marked items and remove them |
 | `u` | Unmark everything |
-| `/` | Filter the column by name |
+| `/` | Filter the column by name or folder |
 | `s` | Sort by size, name or last used |
 | `o` | Reveal in the file manager |
 | `r` | Rescan the folder under the cursor |
@@ -93,7 +94,7 @@ The left column lists seven views. The middle column is where you are. The right
 | `?` | Help |
 | `q` | Quit |
 
-In the review dialog: `enter` moves the items to the Trash, `D` switches to permanent delete (you then type `delete`), `esc` cancels.
+In the review dialog: `enter` moves the items to the Trash, `D` switches to permanent delete (you then type `delete`), `↑` `↓` scroll a long list, `esc` cancels.
 
 ## Safety
 
