@@ -4,38 +4,15 @@
 
 Disklet scans a folder in parallel, shows where the space went, points out what is usually safe to reclaim (build output, caches, old downloads, duplicates, large files), and removes only what you mark, after you review the list. By default it moves things to the Trash.
 
-```text
- disklet  ~                                                     1,402 files  408 MB  scanned in 0.0s
- Build artifacts ▸ ios-app/DerivedData                                       9 items  sorted by size
-┌─ View ───────────────────┬─ Build artifacts ──────────────────┬─ DerivedData ────────────────────┐
-│1 Folders          408 MB │[x] websh…/node_modules   64 MB ███▸│ [ ] Build                 37 MB ▸│
-│                          │[x] rust-playgr…/target   54 MB ██▌▸│                                  │
-│  Reclaimable             │[ ] ios-app/DerivedData   37 MB █▊ ▸│                                  │
-│2 Large files      121 MB │[x] webshop/.next         18 MB ▉  ▸│                                  │
-│3 Caches            50 MB │[ ] ml-experimen…/.venv   15 MB ▋  ▸│                                  │
-│4 Build artifacts  204 MB │[ ] ios-app/Pods           8 MB ▍  ▸│                                  │
-│5 Old downloads     50 MB │[ ] webshop/dist           6 MB ▎  ▸│                                  │
-│6 Duplicates           -- │[ ] notes…/node_modules    3 MB ▏  ▸│                                  │
-│                          │[ ] ml-exp…/__pycache__  164 kB    ▸│                                  │
-│  To review               │                                    │                                  │
-│7 Marked  3        136 MB │                                    │ ──────────────────────────────── │
-│                          │                                    │ ~/Developer/ios-app/DerivedData  │
-│  Disk                    │                                    │ 20 files  last used today        │
-│  ███████████████████░░░░ │                                    │ Build artifact (xcode)           │
-│  412.6 of 494.4 GB used  │                                    │                                  │
-└──────────────────────────┴────────────────────────────────────┴──────────────────────────────────┘
- Marked 3 items   136 MB will be freed                             x review & delete   u unmark all
+![Disklet marking build artifacts, reviewing them and deleting them](docs/assets/demo.gif)
 
- ↑↓/jk move  ←→/hl out/in  1-7 view  space mark  x review & delete  / filter  s sort  ? help  q quit
-```
-
-*Real output on the demo tree from `scripts/gen-fixture.py`, shortened by a few rows; the disk gauge is illustrative.*
+*Rendered from the app's own frames on the demo tree from `scripts/gen-fixture.py`. Colours are approximated; see `scripts/render-demo.py`.*
 
 Status: v0.1. macOS is the main target and Linux is supported. It builds and passes its tests on Windows, but Windows is not a supported platform yet.
 
 ## Why Disklet
 
-- **Fast.** Directories are walked on all cores. On a 300,000-file tree it finishes in about a quarter of the time `du` takes ([benchmarks](#benchmarks)).
+- **Fast.** Directories are walked on all cores. On a 300,000-file tree it is about five times faster than `du` ([benchmarks](#benchmarks)).
 - **Never blocks.** Results stream in while the scan runs. You can browse and mark before it finishes.
 - **Knows what is reclaimable.** `node_modules`, `target`, `DerivedData`, `.venv`, package caches, downloads you have not touched in six months, identical copies of the same file.
 - **Hard to hurt yourself with.** Trash by default, a review before anything happens, a dry-run mode, and a list of paths it refuses to touch ([safety](#safety)).
@@ -120,6 +97,8 @@ In the review dialog: `enter` moves the items to the Trash, `D` switches to perm
 
 ## Safety
 
+![The review dialog listing three items, their sizes and the total](docs/assets/demo-review.png)
+
 Removing files is the dangerous part, so these rules are enforced in code and covered by tests.
 
 - **Trash by default.** Items go to the system Trash and can be recovered from there. Disklet never empties the Trash. The space is released when you empty it.
@@ -140,19 +119,21 @@ A generated tree of 301,100 empty files in 2,220 folders (`scripts/gen-fixture.p
 
 | Tool | Best | Median |
 |---|---|---|
-| `du -sk` | 1873 ms | 1885 ms |
-| `find -type f` (lists names only, no sizes) | 452 ms | 484 ms |
-| `disklet --summary` | 459 ms | 515 ms |
-| `disklet --summary --threads 8` | 348 ms | 432 ms |
-| `disklet --summary --threads 1` | 1100 ms | 1373 ms |
+| `du -sk` | 1956 ms | 2041 ms |
+| `dust -d 0` (1.2.8) | 498 ms | 548 ms |
+| `disklet --summary` | 380 ms | 420 ms |
+| `dua aggregate` (3.2.0) | 199 ms | 200 ms |
 
-Disklet reads the size of every file, as `du` does, and its total matched `du -sk` exactly on the trees it was checked against. This is one machine and a synthetic tree of empty files, so it measures directory traversal, not a real home folder. Other disk-usage tools have not been measured yet; see [known gaps](#known-gaps).
+Disklet is about five times faster than `du` here and somewhat faster than `dust`. `dua` is about twice as fast as Disklet: it only adds up sizes, while Disklet also builds the tree it needs for browsing and classifies every entry, and its scanner still makes one `lstat` call per file on macOS. Closing that gap is the first item on the roadmap.
+
+Disklet reads the size of every file, as `du` does, and its total matched `du -sk` exactly on the trees it was checked against. This is one machine and a synthetic tree of empty files, so it measures directory traversal, not a real home folder.
 
 Reproduce:
 
 ```bash
 python3 scripts/gen-fixture.py bench /tmp/disklet-bench --files 300000
 time du -sk /tmp/disklet-bench
+time dua aggregate /tmp/disklet-bench
 time ./target/release/disklet --summary /tmp/disklet-bench
 ```
 
@@ -173,7 +154,7 @@ This table reflects our reading of each tool's documentation and may be out of d
 
 ## Known gaps
 
-- **Not yet benchmarked against `dua`, `dust`, `gdu` or `ncdu`.**
+- **`dua` scans about twice as fast.** Disklet's scanner makes one `lstat` call per file; reading attributes in bulk (`getattrlistbulk` on macOS) is planned.
 - **Memory.** The whole tree is held in memory, roughly 120 bytes plus the name per file. A home folder with several million files uses a few hundred megabytes.
 - **Sizes of cloud-only files** (iCloud, Dropbox placeholders) are reported as the space they occupy locally, which is close to zero.
 - **"Recover from the Trash" on macOS** works by dragging the item back. Finder's "Put Back" may not be offered, because Disklet does not script Finder.

@@ -92,9 +92,9 @@ They run the real app without a terminal, replay keys, and print one frame as te
 
 On 2026-12-31 endpoint security software stopped a session, most likely because a generated demo tree contained fake keychain and SSH key files. Fixtures and tests no longer create anything with such names. The protection rules for those paths are tested on path strings only.
 
-## Benchmarks compare against `du` and `find` only, for now
+## Benchmarks report a tool that beats Disklet
 
-No other disk-usage tool was installed on the development machine, and installing software needed the owner's approval. The README says so.
+`dua` scans the benchmark tree about twice as fast. The README shows that number next to Disklet's. Measuring the scanner alone showed the time is in the per-file `lstat` calls, not in building the tree, so the fix is a bulk attribute reader, which is left for after v0.1.
 
 ## Folders with unknown contents cannot be marked
 
