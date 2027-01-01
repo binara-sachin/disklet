@@ -76,5 +76,5 @@ frames.append(render(frame_text('4'))); durs.append(2500)
 pal=frames[0].quantize(colors=32,method=Image.Quantize.MEDIANCUT)
 q=[f.quantize(palette=pal,dither=Image.Dither.NONE) for f in frames]
 q[0].save(OUT,save_all=True,append_images=q[1:],duration=durs,loop=0,optimize=True)
-frames[8].save(OUT.replace('.gif','-review.png')); frames[3].save(OUT.replace('.gif','-overview.png'))
+frames[8].save(OUT.replace('.gif','-review.png'))
 print(len(frames),'frames',os.path.getsize(OUT)//1024,'KiB')
