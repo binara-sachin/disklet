@@ -292,6 +292,33 @@ The border, the title, the `!!` line and the typed word are red. Only the word, 
  delete type to confirm   esc cancel
 ```
 
+### A9. Removal in progress
+
+Drawn over the dim columns, where the review was. The list stays and each row resolves in place.
+
+```text
+┌─ Deleting 5 items permanently ─────────────────────────────────────────────┐
+│                                                                            │
+│  ok  11.8 GB   ~/Developer/ios-app/DerivedData                             │
+│  ok   7.9 GB   ~/Downloads/Xcode_15.4.xip                                  │
+│  ▸    6.8 GB   ~/Developer/webshop/node_modules                        45% │
+│       6.4 GB   ~/Developer/rust-playground/target                          │
+│       3.2 GB   ~/Library/Caches/com.spotify.client                         │
+│                                                                            │
+│  ██████████████████████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░  63% │
+│  22.8 GB of 36.1 GB     2 of 5 items     14s                               │
+│                                                                            │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Marks:** green `ok` for a finished item, cyan `▸` for the current one, red `!!` for one that was
+  refused or failed. Waiting items have no mark.
+- **Percentage:** on the current row only, and only once part of it is gone. Items going to the
+  Trash move in one step, so they never show one.
+- **Total:** by size. Items that failed are left out of both numbers, and `1 failed` is added in red.
+- **Long lists:** the current row stays in view between `… 12 above` and `… and 9 more`.
+- **Title:** `Moving 5 items to the Trash` or `Checking 5 items` in the other two cases.
+
 ### A5. Drill-down at 80 x 24
 
 Cursor on `webshop/node_modules`. The active view is in brackets.

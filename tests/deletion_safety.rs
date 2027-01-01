@@ -8,7 +8,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use disklet::delete::{execute, Method, Outcome, Plan, PlanItem, Remover, Report, SystemRemover};
+use disklet::delete::{
+    execute, Method, Outcome, Part, Plan, PlanItem, Progress, Remover, Report, SystemRemover,
+};
 use disklet::safety::{Refusal, SafetyContext};
 use disklet::scan::EntryKind;
 use tempfile::TempDir;
@@ -36,6 +38,7 @@ fn item(path: PathBuf) -> PlanItem {
         path,
         size: 4,
         files: 1,
+        parts: Vec::new(),
     }
 }
 
@@ -325,6 +328,169 @@ mod symlinks {
             ctx.check(&root.join("alias/app.plist")),
             Err(Refusal::Protected(_))
         ));
+    }
+}
+
+/// Deletes for real, keeping a list of the calls; fails for the path in `fail`.
+#[derive(Default)]
+struct Spy {
+    calls: Mutex<Vec<PathBuf>>,
+    fail: Option<PathBuf>,
+}
+
+impl Remover for Spy {
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        panic!("trash called for {}", path.display());
+    }
+    fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+        self.calls.lock().unwrap().push(path.into());
+        if self.fail.as_deref() == Some(path) {
+            return Err(io::Error::other("no delete here"));
+        }
+        SystemRemover.delete_permanently(path)
+    }
+}
+
+/// A plan for one folder that is to be deleted in parts of the given sizes.
+fn split(dir: &Path, parts: &[(&str, u64)], method: Method, dry_run: bool) -> Plan {
+    let mut folder = item(dir.to_path_buf());
+    folder.parts = parts
+        .iter()
+        .map(|&(name, size)| Part {
+            path: dir.join(name),
+            size,
+        })
+        .collect();
+    Plan::new(vec![folder], method, dry_run)
+}
+
+#[test]
+fn parts_are_deleted_before_their_item() {
+    let (_tmp, ctx) = fixture();
+    let dir = ctx.root().join("item");
+    write(&dir.join("a/x"));
+    write(&dir.join("b/y"));
+    write(&dir.join("z"));
+    let plan = split(&dir, &[("a", 4), ("b", 8)], Method::Permanent, false);
+    let spy = Spy::default();
+    let (mut bytes, mut finished) = (Vec::new(), 0);
+
+    let report = execute(&plan, &ctx, &spy, &mut |progress| match progress {
+        Progress::Part(gone) => bytes.push(gone),
+        Progress::Item(_) => finished += 1,
+    });
+
+    assert_eq!(outcome(&report, &dir), &Outcome::Removed);
+    let calls = spy.calls.into_inner().unwrap();
+    assert_eq!(calls, [dir.join("a"), dir.join("b"), dir.clone()]);
+    assert_eq!(bytes, [4, 12]);
+    assert_eq!(finished, 1);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn a_failing_part_leaves_its_item_alone() {
+    let (_tmp, ctx) = fixture();
+    let dir = ctx.root().join("item");
+    write(&dir.join("a/x"));
+    write(&dir.join("b/y"));
+    let plan = split(&dir, &[("a", 4), ("b", 4)], Method::Permanent, false);
+    let spy = Spy {
+        fail: Some(dir.join("a")),
+        ..Spy::default()
+    };
+
+    let report = execute(&plan, &ctx, &spy, &mut |_| {});
+
+    assert_eq!(
+        outcome(&report, &dir),
+        &Outcome::Failed("no delete here".into())
+    );
+    assert_eq!(spy.calls.into_inner().unwrap(), [dir.join("a")]);
+    assert!(dir.join("b/y").exists());
+}
+
+#[test]
+fn trash_and_dry_run_ignore_parts() {
+    let (_tmp, ctx) = fixture();
+    let dir = ctx.root().join("item");
+    write(&dir.join("a/x"));
+
+    let remover = Recording::default();
+    let plan = split(&dir, &[("a", 4)], Method::Trash, false);
+    execute(&plan, &ctx, &remover, &mut |_| {});
+    assert_eq!(
+        remover.0.into_inner().unwrap(),
+        [(Method::Trash, dir.clone())]
+    );
+
+    for method in [Method::Trash, Method::Permanent] {
+        let plan = split(&dir, &[("a", 4)], method, true);
+        let report = execute(&plan, &ctx, &Panicking, &mut |_| {});
+        assert_eq!(outcome(&report, &dir), &Outcome::WouldRemove);
+    }
+    assert!(dir.join("a/x").exists());
+}
+
+#[cfg(unix)]
+mod parts {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn a_folder_swapped_for_a_link_is_not_followed() {
+        let (_tmp, ctx) = fixture();
+        let dir = ctx.root().join("item");
+        let kept = ctx.root().join("keep/sub/file");
+        write(&kept);
+        fs::create_dir(&dir).unwrap();
+        symlink(ctx.root().join("keep"), dir.join("a")).unwrap();
+        let plan = split(&dir, &[("a/sub", 4)], Method::Permanent, false);
+        let spy = Spy::default();
+
+        let report = execute(&plan, &ctx, &spy, &mut |_| {});
+
+        assert_eq!(outcome(&report, &dir), &Outcome::Removed);
+        assert_eq!(spy.calls.into_inner().unwrap(), std::slice::from_ref(&dir));
+        assert!(!dir.exists());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_part_that_is_now_a_link_keeps_its_target() {
+        let (_tmp, ctx) = fixture();
+        let dir = ctx.root().join("item");
+        let kept = ctx.root().join("keep/file");
+        write(&kept);
+        fs::create_dir(&dir).unwrap();
+        symlink(ctx.root().join("keep"), dir.join("a")).unwrap();
+        let plan = split(&dir, &[("a", 4)], Method::Permanent, false);
+        let spy = Spy::default();
+
+        let report = execute(&plan, &ctx, &spy, &mut |_| {});
+
+        assert_eq!(outcome(&report, &dir), &Outcome::Removed);
+        assert_eq!(spy.calls.into_inner().unwrap(), std::slice::from_ref(&dir));
+        assert!(!dir.exists());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_folder_others_can_write_to_is_deleted_in_one_call() {
+        for allow in [false, true] {
+            let (_tmp, ctx) = fixture();
+            let ctx = ctx.allow_shared_folders(allow);
+            let dir = ctx.root().join("item");
+            write(&dir.join("a/x"));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+            let plan = split(&dir, &[("a", 4)], Method::Permanent, false);
+            let spy = Spy::default();
+
+            let report = execute(&plan, &ctx, &spy, &mut |_| {});
+
+            assert_eq!(outcome(&report, &dir), &Outcome::Removed);
+            assert_eq!(spy.calls.into_inner().unwrap(), std::slice::from_ref(&dir));
+        }
     }
 }
 

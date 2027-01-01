@@ -219,12 +219,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let mut max_scroll = 0;
     match &app.dialog {
         Some(Dialog::Confirm(review)) => max_scroll = dialog::confirm(buf, app, layout, review),
-        Some(Dialog::Removing {
-            done,
-            total,
-            dry_run,
-            ..
-        }) => dialog::removing(buf, layout, *done, *total, *dry_run),
+        Some(Dialog::Removing { state, .. }) => dialog::removing(buf, app, layout, state),
         Some(Dialog::Result(report)) => dialog::result(buf, app, layout, report),
         None if app.help => dialog::help(buf, layout),
         None => {}

@@ -4,9 +4,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
-use crate::app::{App, Review};
+use crate::app::{App, Removing, Review};
 use crate::delete::{Method, Outcome, PlanItem, Report};
-use crate::fmt::{files_text, human_count, human_size, items_text, truncate_middle};
+use crate::fmt::{bar, files_text, human_count, human_size, items_text, truncate_middle};
 
 use super::{
     badge, bold, dim, fg, pad, pad_left, plain, put, root_name, spans, tilde, width_of, wrap,
@@ -375,21 +375,129 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     max_scroll
 }
 
-pub(super) fn removing(buf: &mut Buffer, layout: Layout, done: usize, total: usize, dry: bool) {
-    let verb = if dry { "Checking…" } else { "Removing…" };
-    let lines = [
-        blank(),
-        line(format!("   {verb}  {done} of {total}"), bold()),
-        blank(),
-    ];
-    boxed(
-        buf,
-        centred(layout, 40, lines.len()),
-        "",
-        &lines,
-        false,
+/// A duration as `14s`, or `2m 05s` from a minute on.
+fn elapsed_text(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    }
+}
+
+/// Draws the removal: a checklist of the items, a total bar and the counts.
+pub(super) fn removing(buf: &mut Buffer, app: &App, layout: Layout, state: &Removing) {
+    let plan = &state.plan;
+    let total = plan.items.len();
+    let items = items_text(total);
+    let title = match (plan.dry_run, plan.method) {
+        (true, _) => format!("Checking {items}"),
+        (false, Method::Trash) => format!("Moving {items} to the Trash"),
+        (false, Method::Permanent) => format!("Deleting {items} permanently"),
+    };
+    let inner = usize::from(WIDTH.min(layout.width).saturating_sub(2));
+    // The mark and size take 16 columns, the percentage and margin 5.
+    let path_width = inner.saturating_sub(21);
+
+    // Borders, the clear rows around the box and five other lines take the rest.
+    let room = usize::from(layout.height).saturating_sub(4 + 5).max(3);
+    let finished = state.outcomes.len();
+    let current = finished.min(total.saturating_sub(1));
+    let start = if total <= room {
+        0
+    } else {
+        current.saturating_sub(room / 2).min(total - room)
+    };
+    let end = total.min(start + room);
+    // A line for `hidden`, its size under the sizes of the rows.
+    let hidden = |hidden: &[PlanItem], text: String| {
+        let size = hidden
+            .iter()
+            .fold(0u64, |sum, item| sum.saturating_add(item.size));
+        line(
+            format!("     {}   … {text}", pad_left(&human_size(size), 8)),
+            plain(),
+        )
+    };
+
+    let mut lines = vec![blank()];
+    for (i, item) in plan.items.iter().enumerate().take(end).skip(start) {
+        if start > 0 && i == start {
+            let above = &plan.items[..=start];
+            let text = format!("{} above", human_count(above.len() as u64));
+            lines.push(hidden(above, text));
+            continue;
+        }
+        if end < total && i == end - 1 {
+            let rest = &plan.items[i..];
+            let text = format!("and {} more", human_count(rest.len() as u64));
+            lines.push(hidden(rest, text));
+            continue;
+        }
+        let mut percent = String::new();
+        let (mark, mark_style, style) = match state.outcomes.get(i) {
+            Some(Outcome::Removed | Outcome::WouldRemove) => {
+                ("ok", fg(Color::Green).patch(bold()), dim())
+            }
+            Some(Outcome::Refused(_) | Outcome::Failed(_)) => {
+                ("!!", fg(Color::Red).patch(bold()), fg(Color::Red))
+            }
+            None if i == finished => {
+                if state.part > 0 {
+                    let share = state.part.saturating_mul(100) / item.size.max(1);
+                    percent = format!("{}%", share.min(99));
+                }
+                ("▸ ", fg(Color::Cyan).patch(bold()), bold())
+            }
+            None => ("  ", plain(), plain()),
+        };
+        let path = truncate_middle(&tilde(app, &item.path), path_width.saturating_sub(1));
+        lines.push(vec![
+            ("  ".into(), plain()),
+            (mark.into(), mark_style),
+            (
+                format!(
+                    " {}   {}{}",
+                    pad_left(&human_size(item.size), 8),
+                    pad(&path, path_width),
+                    pad_left(&percent, 4)
+                ),
+                style,
+            ),
+        ]);
+    }
+    lines.push(blank());
+
+    let fraction = state.fraction();
+    let cells = inner.saturating_sub(9);
+    lines.push(line(
+        format!(
+            "  {}{}",
+            bar(fraction, cells).replace(' ', "░"),
+            pad_left(&format!("{}%", (fraction * 100.0) as u64), 6)
+        ),
+        plain(),
+    ));
+    let (done, all) = state.bytes();
+    let mut stats = line(
+        format!(
+            "  {} of {}     {finished} of {items}     {}",
+            human_size(done),
+            human_size(all),
+            elapsed_text(state.seconds)
+        ),
         plain(),
     );
+    if state.failed() > 0 {
+        stats.push((
+            format!("     {} failed", state.failed()),
+            fg(Color::Red).patch(bold()),
+        ));
+    }
+    lines.push(stats);
+    lines.push(blank());
+
+    let rect = centred(layout, WIDTH, lines.len());
+    boxed(buf, rect, &title, &lines, false, plain());
 }
 
 pub(super) fn result(buf: &mut Buffer, app: &App, layout: Layout, report: &Report) {
