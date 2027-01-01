@@ -114,7 +114,6 @@ const CACHE_DIRS: &[(&str, &str)] = &[
     (".cargo/registry", "cargo"),
     (".cargo/git", "cargo"),
     (".gradle/caches", "gradle"),
-    (".m2/repository", "maven"),
     (".pnpm-store", "pnpm"),
     ("Library/pnpm/store", "pnpm"),
     (".yarn/cache", "yarn"),
@@ -169,12 +168,7 @@ const ARTIFACTS: &[Artifact] = &[
     artifact("dist", PACKAGE_JSON, "npm", Some("npm run build")),
     artifact(
         "build",
-        &[
-            "package.json",
-            "build.gradle",
-            "build.gradle.kts",
-            "CMakeLists.txt",
-        ],
+        &["build.gradle", "build.gradle.kts", "CMakeLists.txt"],
         "build",
         None,
     ),
@@ -391,6 +385,18 @@ mod tests {
         assert_eq!(
             tools("/p", &[entry("node_modules", EntryKind::File)]),
             [None]
+        );
+    }
+
+    #[test]
+    fn build_needs_more_than_package_json() {
+        let dir = entry("build", EntryKind::Dir);
+        let file = |n| entry(n, EntryKind::File);
+        assert_eq!(tools("/p", &[dir, file("package.json")]), [None, None]);
+        let dir = entry("build", EntryKind::Dir);
+        assert_eq!(
+            tools("/p", &[dir, file("CMakeLists.txt")]),
+            [Some("build"), None]
         );
     }
 

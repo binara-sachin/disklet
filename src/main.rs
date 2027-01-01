@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,7 +8,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use disklet::app::{App, AppConfig};
 use disklet::classify::{Category, Classifier};
 use disklet::cli::Args;
-use disklet::delete::SystemRemover;
+use disklet::delete::{Remover, SystemRemover};
 use disklet::fmt::{human_count, human_size};
 use disklet::model::Tree;
 use disklet::scan::{Duration, ScanEvent, Scanner};
@@ -51,20 +51,36 @@ fn main() -> ExitCode {
     }
 }
 
-fn new_app(args: &Args, root: PathBuf) -> io::Result<App> {
+/// Set to `1` to let `--render-once` remove files.
+const ALLOW_SCRIPTED_REMOVAL: &str = "DISKLET_ALLOW_SCRIPTED_REMOVAL";
+
+/// The remover of a scripted run that may not remove anything.
+struct NoRemoval;
+
+impl Remover for NoRemoval {
+    fn trash(&self, _: &Path) -> io::Result<()> {
+        Err(io::Error::other("scripted runs cannot remove files"))
+    }
+
+    fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+        self.trash(path)
+    }
+}
+
+fn new_app(args: &Args, root: PathBuf, remover: Arc<dyn Remover>) -> io::Result<App> {
     App::new(AppConfig {
         root,
         home: args.home(),
         classify: args.classify_config(),
         scan: args.scan_options(),
         dry_run: args.dry_run,
-        remover: Arc::new(SystemRemover),
+        remover,
     })
 }
 
 /// Runs the terminal interface until the user quits.
 fn interactive(args: &Args, root: PathBuf) -> io::Result<()> {
-    let mut app = new_app(args, root)?;
+    let mut app = new_app(args, root, Arc::new(SystemRemover))?;
     // `try_init` also restores the terminal if the program panics.
     let mut terminal = ratatui::try_init()?;
     let result = run(&mut terminal, &mut app);
@@ -156,7 +172,13 @@ fn render_once(
         })?;
         keys.push(code);
     }
-    let mut app = new_app(args, root)?;
+    let mut app = if std::env::var_os(ALLOW_SCRIPTED_REMOVAL).is_some_and(|v| v == "1") {
+        new_app(args, root, Arc::new(SystemRemover))?
+    } else {
+        let mut app = new_app(args, root, Arc::new(NoRemoval))?;
+        app.lock_dry_run();
+        app
+    };
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
     settle(&mut app, None);
     // Drawing between keys tells the app how many rows fit.

@@ -28,14 +28,32 @@ fn fixture(root: &Path) {
     write(&root.join("Documents/notes.txt"), 5_000);
 }
 
-fn disklet(root: &Path, keys: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_disklet"))
+const ALLOW: &str = "DISKLET_ALLOW_SCRIPTED_REMOVAL";
+
+fn command(root: &Path, keys: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disklet"));
+    command
         .arg(root)
         .arg("--home")
         .arg(root)
         .args(["--render-once", "100x30", "--keys", keys])
-        .output()
-        .unwrap();
+        .env_remove(ALLOW);
+    command
+}
+
+fn disklet(root: &Path, keys: &str) -> String {
+    run(command(root, keys))
+}
+
+/// Like [`disklet`], but allowed to remove files.
+fn disklet_removing(root: &Path, keys: &str) -> String {
+    let mut command = command(root, keys);
+    command.env(ALLOW, "1");
+    run(command)
+}
+
+fn run(mut command: Command) -> String {
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "disklet failed: {}",
@@ -83,7 +101,7 @@ fn scan_mark_and_delete_permanently_removes_only_the_marked_folder() {
     fixture(&root);
 
     // View 4 lists build artifacts largest first, so the cursor starts on node_modules.
-    let screen = disklet(&root, "4 space x D d e l e t e enter");
+    let screen = disklet_removing(&root, "4 space x D d e l e t e enter");
 
     assert!(screen.contains("Deleted 1 item permanently"), "{screen}");
     assert!(!root.join("Developer/webshop/node_modules").exists());
@@ -94,12 +112,30 @@ fn scan_mark_and_delete_permanently_removes_only_the_marked_folder() {
 }
 
 #[test]
+fn a_scripted_run_removes_nothing_unless_allowed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fixture(&root);
+
+    // `n` would turn dry run off again, if that were possible.
+    for keys in [
+        "4 space x D d e l e t e enter",
+        "n 4 space x D d e l e t e enter",
+    ] {
+        let screen = disklet(&root, keys);
+        assert!(screen.contains("DRY RUN"), "{screen}");
+        assert!(screen.contains("Nothing was removed."), "{screen}");
+        assert!(root.join("Developer/webshop/node_modules").exists());
+    }
+}
+
+#[test]
 fn an_incomplete_confirmation_word_removes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     fixture(&root);
 
-    disklet(&root, "4 space x D d e l e t enter");
+    disklet_removing(&root, "4 space x D d e l e t enter");
 
     assert!(root.join("Developer/webshop/node_modules").exists());
 }

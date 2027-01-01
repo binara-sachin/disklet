@@ -56,6 +56,8 @@ pub struct DirBatch {
     pub entries: Vec<RawEntry>,
     /// True when the directory could not be read.
     pub error: bool,
+    /// True when some entries are missing because they could not be read.
+    pub partial: bool,
 }
 
 /// A message from the walker threads.
@@ -160,11 +162,7 @@ impl Scanner {
         let key = self.shared.new_key();
         let shared = Arc::clone(&self.shared);
         // A rescan must count the hard links it claimed the first time again.
-        shared
-            .hard_links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, counted| !counted.starts_with(&path));
+        self.forget(&path);
         shared.active.fetch_add(1, Ordering::SeqCst);
         self.pool.spawn(move || {
             let started = Instant::now();
@@ -180,6 +178,7 @@ impl Scanner {
                         dir: key,
                         entries: Vec::new(),
                         error: true,
+                        partial: false,
                     }));
                 }
             }
@@ -190,6 +189,15 @@ impl Scanner {
             });
         });
         key
+    }
+
+    /// Drops the hard-link claims counted at `path` or beneath it.
+    pub fn forget(&self, path: &Path) {
+        self.shared
+            .hard_links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, counted| !counted.starts_with(path));
     }
 
     /// Stops all walkers from descending further; this scanner stays cancelled.
@@ -216,11 +224,13 @@ fn walk<'s>(s: &Scope<'s>, shared: &'s Shared, path: PathBuf, key: DirKey, root_
     let mut entries = Vec::new();
     let mut subdirs = Vec::new();
     let mut error = false;
+    let mut partial = false;
     match fs::read_dir(&path) {
         Ok(listing) => {
-            for entry in listing.flatten() {
+            for entry in listing {
                 // `DirEntry::metadata` never follows symlinks.
-                let Ok(meta) = entry.metadata() else {
+                let Ok((entry, meta)) = entry.and_then(|e| e.metadata().map(|m| (e, m))) else {
+                    partial = true;
                     continue;
                 };
                 let file_type = meta.file_type();
@@ -262,6 +272,7 @@ fn walk<'s>(s: &Scope<'s>, shared: &'s Shared, path: PathBuf, key: DirKey, root_
         dir: key,
         entries,
         error,
+        partial,
     }));
     for (child, child_key) in subdirs {
         s.spawn(move |s| walk(s, shared, child, child_key, root_dev));
@@ -336,6 +347,46 @@ mod tests {
         assert!(scanner.is_idle());
         let unique: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(unique.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forgotten_hard_links_are_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        fs::write(dir.path().join("a/f"), [1u8; 5000]).unwrap();
+        fs::hard_link(dir.path().join("a/f"), dir.path().join("b/f")).unwrap();
+        let (scanner, rx) = Scanner::new(ScanOptions::default());
+        // Total size of the files listed by one walk, per directory key.
+        let walk = |path: PathBuf| {
+            scanner.start(path);
+            let mut names = HashMap::new();
+            let mut files = Vec::new();
+            loop {
+                match rx.recv().unwrap() {
+                    ScanEvent::Batch(b) => {
+                        for e in b.entries {
+                            match e.dir_key {
+                                Some(key) => {
+                                    names.insert(key, e.name);
+                                }
+                                None => files.push((b.dir, e.size)),
+                            }
+                        }
+                    }
+                    ScanEvent::Finished { .. } => return (names, files),
+                }
+            }
+        };
+        let (names, files) = walk(dir.path().to_path_buf());
+        let (key, _) = *files.iter().find(|(_, size)| *size > 0).unwrap();
+        let counted = names[&key].clone();
+        let other = if counted == "a" { "b" } else { "a" };
+        assert_eq!(walk(dir.path().join(other)).1[0].1, 0);
+        scanner.forget(&dir.path().join(counted));
+        assert!(walk(dir.path().join(other)).1[0].1 > 0);
     }
 
     #[test]

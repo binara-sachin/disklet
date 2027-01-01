@@ -17,7 +17,7 @@ use crate::dupes::{self, DupeEvent, Group};
 use crate::fmt::human_count;
 use crate::model::{NodeId, Tree};
 use crate::safety::{Refusal, SafetyContext};
-use crate::scan::{EntryKind, ScanEvent, ScanOptions, Scanner};
+use crate::scan::{unix_secs, EntryKind, ScanEvent, ScanOptions, Scanner};
 
 /// How often the rows are re-sorted while results stream in.
 const REBUILD_INTERVAL: Duration = Duration::from_millis(250);
@@ -194,6 +194,10 @@ pub struct App {
     dirty: bool,
     rebuilt: Instant,
     quit: bool,
+    /// Dry run is forced on and cannot be turned off.
+    dry_run_locked: bool,
+    /// Folders to rescan once the scanner is idle.
+    rescans: Vec<NodeId>,
 }
 
 /// A file name made safe to draw.
@@ -278,6 +282,8 @@ impl App {
             dirty: false,
             rebuilt: Instant::now(),
             quit: false,
+            dry_run_locked: false,
+            rescans: Vec::new(),
         };
         app.rebuild();
         Ok(app)
@@ -287,6 +293,16 @@ impl App {
     /// searches that have not started yet.
     pub fn set_duplicate_min_size(&mut self, bytes: u64) {
         self.dupe_min_size = bytes;
+    }
+
+    /// Forces dry run on for as long as the app lives.
+    pub fn lock_dry_run(&mut self) {
+        self.config.dry_run = true;
+        self.dry_run_locked = true;
+    }
+
+    fn toggle_dry_run(&mut self) {
+        self.config.dry_run = self.dry_run_locked || !self.config.dry_run;
     }
 
     /// The scanned tree.
@@ -323,6 +339,7 @@ impl App {
         let mut changed = self.pump_scan(budget);
         changed |= self.pump_dupes();
         changed |= self.pump_removal();
+        changed |= self.start_queued_rescan();
         if self.dirty
             && (!self.scanning()
                 || self.rows.is_empty()
@@ -438,34 +455,53 @@ impl App {
         };
         if !report.dry_run {
             for result in &report.results {
-                if result.outcome != Outcome::Removed {
+                let path = &result.item.path;
+                let Some(&(_, id)) = ids.iter().find(|(p, _)| p == path) else {
                     continue;
-                }
-                if let Some(&(_, id)) = ids.iter().find(|(p, _)| *p == result.item.path) {
-                    self.tree.remove(id);
-                    self.marks.remove(&id);
+                };
+                match result.outcome {
+                    Outcome::Removed => {
+                        self.scanner.forget(path);
+                        self.tree.remove(id);
+                        self.marks.remove(&id);
+                    }
+                    // Part of it may be gone, so what is shown has to be read again.
+                    Outcome::Failed(_) => {
+                        self.marks.remove(&id);
+                        match path.symlink_metadata() {
+                            Err(_) => self.tree.remove(id),
+                            Ok(meta) if meta.is_dir() => self.rescans.push(id),
+                            Ok(_) => {}
+                        }
+                    }
+                    Outcome::WouldRemove | Outcome::Refused(_) => {}
                 }
             }
             let tree = &self.tree;
             self.marks.retain(|&id| !tree.node(id).removed);
             self.disk = disk_space(self.tree.root_path());
-            let keep = self
-                .stack
-                .iter()
-                .take_while(|&&key| match key {
-                    Key::Node(id) => !self.tree.node(id).removed,
-                    Key::Group(g) => self.copies(g).len() > 1,
-                })
-                .count();
-            if keep < self.stack.len() {
-                self.stack.truncate(keep);
-                self.anchor = None;
-                self.cursor = 0;
-            }
+            self.trim_stack();
             self.rebuild();
         }
         self.dialog = Some(Dialog::Result(report));
         true
+    }
+
+    /// Leaves any opened level that no longer exists.
+    fn trim_stack(&mut self) {
+        let keep = self
+            .stack
+            .iter()
+            .take_while(|&&key| match key {
+                Key::Node(id) => !self.tree.node(id).removed,
+                Key::Group(g) => self.copies(g).len() > 1,
+            })
+            .count();
+        if keep < self.stack.len() {
+            self.stack.truncate(keep);
+            self.anchor = None;
+            self.cursor = 0;
+        }
     }
 
     /// The live copies of duplicate group `index`.
@@ -734,6 +770,18 @@ impl App {
                 self.message = Some(format!("Can't mark {name}: {refusal}"));
                 return;
             }
+            if self.tree.has_unknown(id) {
+                let node = self.tree.node(id);
+                let why = if node.skipped {
+                    "it is on another filesystem"
+                } else if node.error {
+                    "it could not be read"
+                } else {
+                    "it contains a folder that could not be scanned"
+                };
+                self.message = Some(format!("Can't mark {name}: {why}"));
+                return;
+            }
             let inside: Vec<NodeId> = self
                 .marks
                 .iter()
@@ -781,9 +829,60 @@ impl App {
             .count()
     }
 
+    /// Unmarks items that turned out to hold something the scan could not see.
+    fn drop_unknown_marks(&mut self) {
+        let before = self.marks.len();
+        let tree = &self.tree;
+        self.marks.retain(|&id| !tree.has_unknown(id));
+        let dropped = before - self.marks.len();
+        if dropped > 0 {
+            self.message = Some(if dropped == 1 {
+                "1 marked item was unmarked: its contents are not fully known".to_string()
+            } else {
+                format!("{dropped} marked items were unmarked: their contents are not fully known")
+            });
+            self.rebuild();
+        }
+    }
+
+    /// Unmarks duplicate copies that no longer match what was compared.
+    fn drop_changed_duplicates(&mut self) {
+        let Dupes::Done(groups) = &self.dupes else {
+            return;
+        };
+        let changed: Vec<NodeId> = groups
+            .iter()
+            .flat_map(|group| group.ids.iter().map(|&id| (id, group.file_len)))
+            .filter(|&(id, len)| {
+                self.marks.contains(&id)
+                    && !self.tree.path(id).symlink_metadata().is_ok_and(|meta| {
+                        meta.is_file()
+                            && meta.len() == len
+                            && unix_secs(meta.modified()) == self.tree.node(id).mtime
+                    })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for &id in &changed {
+            self.marks.remove(&id);
+            let name = display_name(&self.tree.node(id).name);
+            self.message = Some(format!(
+                "{name} changed since it was compared and was unmarked"
+            ));
+        }
+        if !changed.is_empty() {
+            self.rebuild();
+        }
+    }
+
     fn review(&mut self) {
         if self.marks.is_empty() {
             self.message = Some("Nothing marked.".into());
+            return;
+        }
+        self.drop_changed_duplicates();
+        self.drop_unknown_marks();
+        if self.marks.is_empty() {
             return;
         }
         let refused = self
@@ -800,6 +899,11 @@ impl App {
     }
 
     fn execute(&mut self, method: Method) {
+        self.drop_unknown_marks();
+        if self.marks.is_empty() {
+            self.dialog = None;
+            return;
+        }
         let plan = self.plan(method);
         let ids = self
             .marks
@@ -835,6 +939,25 @@ impl App {
             self.message = Some("Wait for the scan to finish".into());
             return;
         }
+        self.rescan_node(id);
+    }
+
+    /// Starts the next folder queued after a failed removal, if the scanner is free.
+    fn start_queued_rescan(&mut self) -> bool {
+        if self.scanning() || !self.scanner.is_idle() {
+            return false;
+        }
+        while let Some(id) = self.rescans.pop() {
+            if !self.tree.node(id).removed {
+                self.rescan_node(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reads a folder again; the scanner must be idle.
+    fn rescan_node(&mut self, id: NodeId) {
         let inside: Vec<NodeId> = self
             .marks
             .iter()
@@ -853,6 +976,7 @@ impl App {
         self.dupes = Dupes::NotStarted;
         self.started = Instant::now();
         self.anchor = Some(Key::Node(id));
+        self.trim_stack();
         self.rebuild();
     }
 
@@ -912,7 +1036,7 @@ impl App {
             },
             Some(Dialog::Confirm { permanent, .. }) => match code {
                 KeyCode::Esc => self.dialog = None,
-                KeyCode::Char('n') => self.config.dry_run = !self.config.dry_run,
+                KeyCode::Char('n') => self.toggle_dry_run(),
                 KeyCode::Char('D') if !unfinished => *permanent = true,
                 KeyCode::Enter if !unfinished => self.execute(Method::Trash),
                 _ => {}
@@ -979,7 +1103,7 @@ impl App {
                 self.move_to(self.cursor);
                 self.rebuild();
             }
-            KeyCode::Char('n') => self.config.dry_run = !self.config.dry_run,
+            KeyCode::Char('n') => self.toggle_dry_run(),
             KeyCode::Char('o') => {
                 if let Some(id) = self.current_node() {
                     reveal(&self.tree.path(id));

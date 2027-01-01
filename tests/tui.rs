@@ -520,3 +520,145 @@ fn symlinks_are_listed_but_never_followed() {
         "keep"
     );
 }
+
+/// Makes a folder unreadable until dropped.
+#[cfg(unix)]
+struct Sealed(PathBuf);
+
+#[cfg(unix)]
+impl Sealed {
+    /// `None` if the folder can be read anyway, e.g. when running as root.
+    fn new(path: PathBuf) -> Option<Sealed> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let sealed = Sealed(path);
+        std::fs::read_dir(&sealed.0).is_err().then_some(sealed)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_folders_and_their_parents_cannot_be_marked() {
+    let f = Fixture::new();
+    f.file("top/sealed/data.bin", 10_000, 1);
+    let Some(_sealed) = Sealed::new(f.home.join("top/sealed")) else {
+        return;
+    };
+    let mut app = f.scanned();
+    key(&mut app, ' ');
+    assert_has(
+        &status(&mut app),
+        "Can't mark top: it contains a folder that could not be scanned",
+    );
+    assert_has(&screen(&mut app), " -  top");
+    press(&mut app, KeyCode::Right);
+    assert_has(&screen(&mut app), " -  sealed");
+    assert_has(
+        &screen_at(&mut app, 140, 30),
+        "Unreadable; contents unknown",
+    );
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Can't mark sealed: it could not be read");
+    key(&mut app, 'x');
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mark_is_dropped_when_the_scan_finds_unknown_contents() {
+    let f = Fixture::new();
+    f.file("top/sealed/data.bin", 10_000, 1);
+    let Some(_sealed) = Sealed::new(f.home.join("top/sealed")) else {
+        return;
+    };
+    let mut app = f.app(Arc::new(Untouchable));
+    // A zero budget applies one event: the root listing.
+    let start = Instant::now();
+    while !app.pump(Duration::ZERO) {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Marked 1 item ");
+    settle(&mut app);
+    key(&mut app, 'x');
+    assert_has(
+        &status(&mut app),
+        "1 marked item was unmarked: its contents are not fully known",
+    );
+    assert!(!screen(&mut app).contains("to Trash"));
+}
+
+/// Deletes one file of the folder, or all of it, and then reports failure.
+struct HalfRemover {
+    everything: bool,
+}
+
+impl Remover for HalfRemover {
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        if self.everything {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path.join("clip.bin"))?;
+        }
+        Err(io::Error::other("stopped part-way"))
+    }
+    fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+        self.trash(path)
+    }
+}
+
+#[test]
+fn a_failed_removal_leaves_no_stale_rows() {
+    for everything in [false, true] {
+        let f = Fixture::standard();
+        let mut app = f.app(Arc::new(HalfRemover { everything }));
+        settle(&mut app);
+        select(&mut app, "media");
+        key(&mut app, ' ');
+        // Open it, so that the level shown is the one being removed.
+        select(&mut app, "media");
+        press(&mut app, KeyCode::Right);
+        key(&mut app, 'x');
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        press(&mut app, KeyCode::Esc);
+        let text = screen(&mut app);
+        assert!(!text.contains("clip.bin"), "{text}");
+        assert_eq!(text.contains("media"), !everything, "{text}");
+        assert_eq!(text.contains("small.bin"), !everything, "{text}");
+        key(&mut app, 'x');
+        assert_has(&status(&mut app), "Nothing marked.");
+    }
+}
+
+#[test]
+fn a_duplicate_changed_since_comparing_is_unmarked() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    let mut app = f.scanned();
+    app.set_duplicate_min_size(1);
+    key(&mut app, '6');
+    settle(&mut app);
+    press(&mut app, KeyCode::Right);
+    f.file("a/copy.bin", 30_000, 9);
+    select(&mut app, "a");
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    assert_has(
+        &status(&mut app),
+        "copy.bin changed since it was compared and was unmarked",
+    );
+    assert!(!screen(&mut app).contains("to Trash"));
+    assert!(f.home.join("a/copy.bin").exists());
+}

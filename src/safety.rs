@@ -23,6 +23,8 @@ pub enum Refusal {
     Missing,
     /// The real location of the item's parent is outside the real root.
     EscapesViaSymlink,
+    /// The folder is where another filesystem is mounted.
+    MountPoint,
 }
 
 impl std::fmt::Display for Refusal {
@@ -39,6 +41,7 @@ impl std::fmt::Display for Refusal {
             Refusal::EscapesViaSymlink => {
                 f.write_str("a symlink leads this path outside the scan root")
             }
+            Refusal::MountPoint => f.write_str("this folder is a mount point"),
         }
     }
 }
@@ -69,6 +72,11 @@ const SYSTEM_SUBTREES: &[&str] = &[
     "lib32",
     "lib64",
     "Library",
+    "var/lib",
+    "var/db",
+    "var/root",
+    "private/var/db",
+    "private/var/root",
 ];
 
 /// Folders that are protected themselves, while their contents may be removed.
@@ -122,6 +130,7 @@ const HOME_SUBTREES: &[(&str, &str)] = &[
     ("Library/Keychains", SECRETS),
     ("Library/Preferences", SETTINGS),
     ("Library/Mobile Documents", CLOUD),
+    ("Library/CloudStorage", CLOUD),
     (".Trash", TRASH),
     (".local/share/Trash", TRASH),
 ];
@@ -336,8 +345,27 @@ impl SafetyContext {
         if real == self.root {
             return Err(Refusal::IsRoot);
         }
-        self.protected(&real)
+        self.protected(&real)?;
+        check_mount_point(&real_parent, &real)
     }
+}
+
+/// Refuses a real directory that is on a different filesystem from its parent.
+#[cfg(unix)]
+fn check_mount_point(parent: &Path, path: &Path) -> Result<(), Refusal> {
+    use std::os::unix::fs::MetadataExt;
+
+    let stat = |p: &Path| p.symlink_metadata().map_err(|_| Refusal::Missing);
+    let item = stat(path)?;
+    if item.is_dir() && item.dev() != stat(parent)?.dev() {
+        return Err(Refusal::MountPoint);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_mount_point(_parent: &Path, _path: &Path) -> Result<(), Refusal> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -405,6 +433,13 @@ mod tests {
             "/Users/sam/Library/Keychains/login.keychain-db",
             "/Users/sam/Library/Preferences/x.plist",
             "/Users/sam/Library/Mobile Documents/x",
+            "/Users/sam/Library/CloudStorage",
+            "/Users/sam/Library/CloudStorage/x",
+            "/var/lib/x",
+            "/var/db/x",
+            "/var/root/x",
+            "/private/var/db/x",
+            "/private/var/root/x",
             "/Users/sam/.Trash/x",
             "/Users/sam/.local/share/Trash/x",
         ];

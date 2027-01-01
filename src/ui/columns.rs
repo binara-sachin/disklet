@@ -214,7 +214,7 @@ fn mark_of(app: &App, id: NodeId) -> Mark {
         Mark::Own
     } else if app.marked_ancestor(id).is_some() {
         Mark::Inherited
-    } else if app.refusal(id).is_some() {
+    } else if app.refusal(id).is_some() || app.tree.has_unknown(id) {
         Mark::Protected
     } else {
         Mark::None
@@ -419,6 +419,11 @@ fn details(app: &App, id: NodeId, width: usize) -> Vec<String> {
             line = format!("{line}  {ago}");
         }
         lines.push(line);
+        if node.skipped {
+            lines.push("Other filesystem; not scanned".to_string());
+        } else if node.error {
+            lines.push("Unreadable; contents unknown".to_string());
+        }
         lines.extend(kind_lines(app, id));
     } else {
         lines.push(format!("{}  {}", human_size(node.size), files(1)));

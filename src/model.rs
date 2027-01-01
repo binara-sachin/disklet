@@ -42,8 +42,12 @@ pub struct Node {
     pub atime: i64,
     /// Scan progress.
     pub state: ScanState,
-    /// The directory could not be read.
+    /// The directory could not be read, fully or in part.
     pub error: bool,
+    /// The directory was not walked because it is on another filesystem.
+    pub skipped: bool,
+    /// Nodes in this subtree, this one included, whose contents are unknown.
+    pub unknown: u32,
     /// The node was removed from the tree.
     pub removed: bool,
     /// Set when this node is a cache or build-artifact item.
@@ -93,6 +97,8 @@ impl Tree {
             atime,
             state: ScanState::Queued,
             error: false,
+            skipped: false,
+            unknown: 0,
             removed: false,
             tag: None,
             in_item: false,
@@ -163,6 +169,7 @@ impl Tree {
             .classify_dir(&self.path(id), dir_in_item, &batch.entries);
 
         let (mut size, mut files, mut pending) = (0u64, 0u64, 0u32);
+        let mut unknown = u32::from(batch.error || batch.partial);
         self.nodes[dir].children.reserve(batch.entries.len());
         for (entry, verdict) in batch.entries.into_iter().zip(verdicts) {
             let child = NodeId(self.nodes.len() as u32);
@@ -170,6 +177,8 @@ impl Tree {
             let key = entry.dir_key.filter(|_| is_dir);
             size += entry.size;
             files += u64::from(!is_dir);
+            let skipped = is_dir && key.is_none();
+            unknown += u32::from(skipped);
             pending += u32::from(key.is_some());
             if let Some(tag) = verdict.tag {
                 self.items[tag.category as usize].push(child);
@@ -195,6 +204,8 @@ impl Tree {
                     ScanState::Done
                 },
                 error: false,
+                skipped,
+                unknown: u32::from(skipped),
                 removed: false,
                 tag: verdict.tag,
                 in_item: dir_in_item || verdict.tag.is_some(),
@@ -211,13 +222,14 @@ impl Tree {
             let node = &mut self.nodes[node.0 as usize];
             node.size += size;
             node.files += files;
+            node.unknown += unknown;
             up = node.parent;
         }
 
         self.info[dir].listed = true;
         self.info[dir].pending += pending;
         self.nodes[dir].state = ScanState::Scanning;
-        self.nodes[dir].error = batch.error;
+        self.nodes[dir].error = batch.error || batch.partial;
         if batch.error || self.info[dir].pending == 0 {
             self.complete(id);
         }
@@ -226,6 +238,11 @@ impl Tree {
     /// True when everything beneath the node is known.
     pub fn is_done(&self, id: NodeId) -> bool {
         self.node(id).state == ScanState::Done
+    }
+
+    /// True when the node is, or contains, a directory whose contents are unknown.
+    pub fn has_unknown(&self, id: NodeId) -> bool {
+        self.node(id).unknown > 0
     }
 
     /// True when the root is done.
@@ -243,6 +260,7 @@ impl Tree {
             return;
         }
         let (size, files, was_done) = (node.size, node.files, node.state == ScanState::Done);
+        let unknown = node.unknown;
 
         self.nodes[parent.0 as usize].children.retain(|&c| c != id);
         let mut up = Some(parent);
@@ -250,6 +268,7 @@ impl Tree {
             let ancestor = &mut self.nodes[ancestor.0 as usize];
             ancestor.size = ancestor.size.saturating_sub(size);
             ancestor.files = ancestor.files.saturating_sub(files);
+            ancestor.unknown = ancestor.unknown.saturating_sub(unknown);
             up = ancestor.parent;
         }
 
@@ -282,7 +301,16 @@ impl Tree {
         }
         self.info[index].pending = 0;
         self.nodes[index].state = ScanState::Queued;
+        if self.nodes[index].error || self.nodes[index].skipped {
+            let mut up = Some(id);
+            while let Some(node) = up {
+                let node = &mut self.nodes[node.0 as usize];
+                node.unknown = node.unknown.saturating_sub(1);
+                up = node.parent;
+            }
+        }
         self.nodes[index].error = false;
+        self.nodes[index].skipped = false;
         self.bind(new_key, id);
 
         if was_done {
@@ -375,6 +403,7 @@ mod tests {
             dir: DirKey(dir),
             entries,
             error: false,
+            partial: false,
         }
     }
 
@@ -438,5 +467,49 @@ mod tests {
         assert_eq!(t.node(t.root()).size, 1);
         t.apply(batch(4, Vec::new()));
         assert!(t.is_scan_complete());
+    }
+
+    #[test]
+    fn unknown_contents_are_counted_up_the_tree() {
+        let mut t = tree();
+        let unwalked = RawEntry {
+            kind: EntryKind::Dir,
+            ..entry("mount", 1, None)
+        };
+        t.apply(batch(
+            0,
+            vec![unwalked, entry("a", 1, Some(1)), entry("b", 1, Some(2))],
+        ));
+        let root = t.root();
+        let [mount, a, b] = t.node(root).children[..] else {
+            panic!("expected three children");
+        };
+        assert!(t.node(mount).skipped && t.has_unknown(mount));
+        assert_eq!(t.node(root).unknown, 1);
+
+        t.apply(batch(1, vec![entry("c", 1, Some(3))]));
+        let c = t.node(a).children[0];
+        t.apply(DirBatch {
+            error: true,
+            ..batch(3, Vec::new())
+        });
+        t.apply(DirBatch {
+            partial: true,
+            ..batch(2, vec![entry("f", 1, None)])
+        });
+        assert!(t.node(c).error && t.node(b).error);
+        assert_eq!(t.node(b).children.len(), 1);
+        assert_eq!((t.node(a).unknown, t.node(b).unknown), (1, 1));
+        assert_eq!(t.node(root).unknown, 3);
+        assert!(t.is_scan_complete());
+
+        t.remove(b);
+        assert_eq!(t.node(root).unknown, 2);
+        t.reset_subtree(a, DirKey(4));
+        assert!(!t.has_unknown(a));
+        assert_eq!(t.node(root).unknown, 1);
+        t.reset_subtree(mount, DirKey(5));
+        assert!(!t.node(mount).skipped);
+        assert!(!t.has_unknown(root));
     }
 }

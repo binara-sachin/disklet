@@ -90,6 +90,8 @@ impl Remover for SystemRemover {
 
     #[cfg(not(target_os = "macos"))]
     fn trash(&self, path: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        let path = &strip_verbatim(path.to_path_buf());
         trash::delete(path).map_err(io::Error::other)
     }
 
@@ -108,6 +110,17 @@ impl Remover for SystemRemover {
         }
         std::fs::remove_file(path)
     }
+}
+
+/// Turns `\\?\C:\...` into `C:\...`, which the Windows trash understands.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 /// What happened to one item.
@@ -237,6 +250,15 @@ mod tests {
         assert_eq!(paths, ["/r/ab", "/r/z", "/r/a"].map(PathBuf::from));
         assert_eq!(plan.total_size(), 50);
         assert_eq!(plan.total_files(), 3);
+    }
+
+    #[test]
+    fn verbatim_prefix_is_stripped_only_from_drive_paths() {
+        let strip = |p: &str| strip_verbatim(PathBuf::from(p));
+        assert_eq!(strip(r"\\?\C:\a\b"), PathBuf::from(r"C:\a\b"));
+        for kept in [r"\\?\UNC\server\share\a", r"\\?\Volume{1}\a", r"C:\a", "/a"] {
+            assert_eq!(strip(kept), PathBuf::from(kept));
+        }
     }
 
     struct Failing;

@@ -127,7 +127,8 @@ Removing files is the dangerous part, so these rules are enforced in code and co
 - **Nothing is removed without a review.** The dialog lists each item with its size and file count, and the total that will be freed.
 - **Dry run.** With `--dry-run` or `n`, a `DRY RUN` badge is always on screen and confirming produces a report. The code that removes files is not reached.
 - **Symlinks are never followed.** The scanner lists a link as a link. Removing a link removes the link, never its target. An item whose real parent folder lies outside the scan root is refused.
-- **Protected paths cannot be marked.** System folders (`/System`, `/usr`, `/bin`, `/etc`, `/Library`, `C:\Windows`), your home folder and its standard folders (`Documents`, `Desktop`, `Downloads`, and so on; their contents can still be removed), credential stores (`~/.ssh`, `~/.gnupg`, keychains), the scan root, and anything above your home folder.
+- **Unknown contents cannot be marked.** A folder on another filesystem, or one Disklet could not read, cannot be marked, and neither can a folder that contains one.
+- **Protected paths cannot be marked.** System folders (`/System`, `/usr`, `/bin`, `/etc`, `/Library`, `C:\Windows`), your home folder and its standard folders (`Documents`, `Desktop`, `Downloads`, and so on; their contents can still be removed), credential stores (`~/.ssh`, `~/.gnupg`, keychains), cloud-synced folders (iCloud Drive, `~/Library/CloudStorage`), the scan root, and anything above your home folder.
 - **Checked twice.** Every item is checked when it is drawn and again, against the real filesystem, immediately before it is removed.
 - **A folder still being scanned cannot be confirmed**, so the total you approve is final.
 
@@ -179,6 +180,8 @@ This table reflects our reading of each tool's documentation and may be out of d
 - **Files in use** are not detected. A running app's cache or a live disk image can be marked like anything else.
 - **No configuration file.** Category rules are built in.
 - **Windows** builds and passes tests but has not been used for real work.
+- **Hard links.** A file with several hard links is counted once, at whichever link the scanner reaches first, and removing one link is reported as freeing its full size even though the space is only released when the last link goes.
+- **Build-artifact rules are heuristics.** `dist` next to a `package.json` is treated as build output even if your project commits it. Check the preview before marking.
 
 ## Contributing
 
@@ -194,7 +197,7 @@ cargo test
 - **Never test removal on real files.** Tests build their fixtures in a temporary folder. `python3 scripts/gen-fixture.py demo <dir>` creates a fake home folder to try the app on: `disklet <dir> --home <dir> --large-file-min 5MB`.
 - Fixtures must not contain files named like credentials (`.ssh`, keychains). Security software may react to them, and the protection rules for those paths are tested on path strings alone.
 - One test moves a file to the real Trash. It runs only when `DISKLET_TEST_REAL_TRASH=1`, which CI sets.
-- `disklet <dir> --render-once 100x30 --keys "4 space x"` prints one frame as text after replaying keys. It is handy for checking a layout change and is what the end-to-end tests use.
+- `disklet <dir> --render-once 100x30 --keys "4 space x"` prints one frame as text after replaying keys. It runs as a dry run unless `DISKLET_ALLOW_SCRIPTED_REMOVAL=1` is set. It is handy for checking a layout change and is what the end-to-end tests use.
 - A new build-artifact or cache rule goes in `src/classify.rs` with a test. Prefer rules that need a marker file over rules that match a bare name.
 
 ## Licence

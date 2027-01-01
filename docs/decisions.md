@@ -95,3 +95,15 @@ On 2026-12-31 endpoint security software stopped a session, most likely because 
 ## Benchmarks compare against `du` and `find` only, for now
 
 No other disk-usage tool was installed on the development machine, and installing software needed the owner's approval. The README says so.
+
+## Folders with unknown contents cannot be marked
+
+An independent review found that a mount point (not walked by default) and an unreadable folder both looked like small finished folders, so the review dialog could promise "0 B, 0 files" for something far larger. Such a folder, and any folder containing one, can no longer be marked. As a backstop, the final check refuses a directory on a different device from its parent.
+
+## Scripted runs are dry runs
+
+`--render-once` with `--keys` runs as a locked dry run unless `DISKLET_ALLOW_SCRIPTED_REMOVAL=1` is set. Only the end-to-end tests set it. Without this, the flag could remove files with nobody looking at the review.
+
+## `build` beside `package.json` is not a build artifact
+
+In Electron and older webpack projects `build/` holds source resources. `build` now needs a Gradle or CMake file next to it. The `~/.m2/repository` rule was dropped because locally installed Maven artifacts cannot be downloaded again.
