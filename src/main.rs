@@ -1,12 +1,23 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
 
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use disklet::app::{App, AppConfig};
 use disklet::classify::{Category, Classifier};
 use disklet::cli::Args;
+use disklet::delete::SystemRemover;
 use disklet::fmt::{human_count, human_size};
 use disklet::model::Tree;
 use disklet::scan::{Duration, ScanEvent, Scanner};
+use disklet::ui;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+/// Time spent applying scan results between two looks at the keyboard.
+const PUMP_BUDGET: Duration = Duration::from_millis(8);
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -22,11 +33,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !args.summary {
-        eprintln!("The interactive interface is not built yet. Use --summary.");
-        return ExitCode::FAILURE;
-    }
-    match summary(&args, root, &mut io::stdout().lock()) {
+    let result = if args.summary {
+        summary(&args, root, &mut io::stdout().lock())
+    } else if let Some((width, height)) = args.render_once {
+        render_once(&args, root, width, height, &mut io::stdout().lock())
+    } else {
+        interactive(&args, root)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         // The reader went away, e.g. `| head`.
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -35,6 +49,124 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn new_app(args: &Args, root: PathBuf) -> io::Result<App> {
+    App::new(AppConfig {
+        root,
+        home: args.home(),
+        classify: args.classify_config(),
+        scan: args.scan_options(),
+        dry_run: args.dry_run,
+        remover: Arc::new(SystemRemover),
+    })
+}
+
+/// Runs the terminal interface until the user quits.
+fn interactive(args: &Args, root: PathBuf) -> io::Result<()> {
+    let mut app = new_app(args, root)?;
+    // `try_init` also restores the terminal if the program panics.
+    let mut terminal = ratatui::try_init()?;
+    let result = run(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+    let mut redraw = true;
+    while !app.should_quit() {
+        redraw |= app.pump(PUMP_BUDGET);
+        if redraw {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            redraw = false;
+        }
+        // Come straight back while results are still queueing up.
+        let wait = Duration::from_millis(if app.is_busy() { 10 } else { 50 });
+        if !event::poll(wait)? {
+            continue;
+        }
+        loop {
+            match event::read()? {
+                // Windows also reports releases.
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    app.on_key(key);
+                    redraw = true;
+                }
+                Event::Resize(..) => redraw = true,
+                _ => {}
+            }
+            if app.should_quit() || !event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pumps until nothing is running, or until `limit` has passed.
+fn settle(app: &mut App, limit: Option<Duration>) {
+    let start = Instant::now();
+    loop {
+        app.pump(PUMP_BUDGET);
+        if !app.is_busy() || limit.is_some_and(|limit| start.elapsed() >= limit) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.pump(PUMP_BUDGET);
+}
+
+fn key_code(name: &str) -> Option<KeyCode> {
+    Some(match name {
+        "space" => KeyCode::Char(' '),
+        "enter" => KeyCode::Enter,
+        "esc" => KeyCode::Esc,
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "backspace" => KeyCode::Backspace,
+        "pgup" => KeyCode::PageUp,
+        "pgdn" => KeyCode::PageDown,
+        _ => {
+            let mut chars = name.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(c)
+        }
+    })
+}
+
+/// Scans, applies `--keys`, and writes one frame as text.
+fn render_once(
+    args: &Args,
+    root: PathBuf,
+    width: u16,
+    height: u16,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut keys = Vec::new();
+    for name in args.keys.as_deref().unwrap_or("").split_whitespace() {
+        let code = key_code(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("unknown key '{name}'"))
+        })?;
+        keys.push(code);
+    }
+    let mut app = new_app(args, root)?;
+    let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+    settle(&mut app, None);
+    // Drawing between keys tells the app how many rows fit.
+    terminal.draw(|frame| ui::draw(frame, &mut app))?;
+    for code in keys {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        settle(&mut app, Some(Duration::from_secs(30)));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+    }
+    write!(out, "{}", ui::buffer_to_text(terminal.backend().buffer()))
 }
 
 /// Scans `root` to completion and writes the plain-text summary.

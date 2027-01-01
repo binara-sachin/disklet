@@ -143,6 +143,11 @@ impl Tree {
         path
     }
 
+    /// The directory a walker key is bound to.
+    pub fn node_for_key(&self, key: DirKey) -> Option<NodeId> {
+        self.keys.get(key.0 as usize).copied().flatten()
+    }
+
     /// Applies one directory listing; unknown keys are ignored.
     pub fn apply(&mut self, batch: DirBatch) {
         let Some(&Some(id)) = self.keys.get(batch.dir.0 as usize) else {

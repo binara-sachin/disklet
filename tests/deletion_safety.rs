@@ -167,7 +167,7 @@ fn protected_items_inside_the_root_survive() {
     })
     .unwrap();
     let home = ctx.root().join("home");
-    let key = home.join(".ssh/key");
+    let key = home.join("Library/Preferences/app.plist");
     let documents = home.join("Documents");
     let old = documents.join("old.txt");
     write(&key);
@@ -305,13 +305,13 @@ mod symlinks {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let home = root.join("home");
-        let key = home.join(".ssh/key");
+        let key = home.join("Library/Preferences/app.plist");
         write(&key);
-        symlink(home.join(".ssh"), root.join("alias")).unwrap();
+        symlink(home.join("Library/Preferences"), root.join("alias")).unwrap();
         let ctx = SafetyContext::new(&root, Some(home)).unwrap();
 
         assert!(matches!(
-            ctx.check(&root.join("alias/key")),
+            ctx.check(&root.join("alias/app.plist")),
             Err(Refusal::Protected(_))
         ));
     }

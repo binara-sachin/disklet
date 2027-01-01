@@ -50,6 +50,28 @@ pub struct Args {
     /// Overrides the home directory used by cache and download rules
     #[arg(long, value_name = "DIR", hide = true)]
     pub home: Option<PathBuf>,
+
+    /// Draw one frame of the given size as text and exit
+    #[arg(long, value_name = "COLSxROWS", value_parser = parse_screen, hide = true)]
+    pub render_once: Option<(u16, u16)>,
+
+    /// Keys to apply before drawing with --render-once
+    #[arg(
+        long,
+        value_name = "STRING",
+        requires = "render_once",
+        hide = true,
+        allow_hyphen_values = true
+    )]
+    pub keys: Option<String>,
+}
+
+/// Parses `100x30`.
+fn parse_screen(s: &str) -> Result<(u16, u16), String> {
+    s.split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .ok_or_else(|| format!("invalid size '{s}' (try 100x30)"))
 }
 
 impl Args {

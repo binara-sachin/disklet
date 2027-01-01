@@ -1,0 +1,522 @@
+//! Drives the terminal interface against fixtures in temporary directories.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use disklet::app::{App, AppConfig};
+use disklet::classify::ClassifyConfig;
+use disklet::delete::{Remover, SystemRemover};
+use disklet::fmt::human_size;
+use disklet::scan::ScanOptions;
+use disklet::ui;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use tempfile::TempDir;
+
+/// A fake home inside a temporary directory; the home is also the scan root.
+struct Fixture {
+    dir: TempDir,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        Fixture { dir, home }
+    }
+
+    /// Writes `len` bytes of `fill` to a path below the home.
+    fn file(&self, path: &str, len: usize, fill: u8) {
+        let path = self.home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![fill; len]).unwrap();
+    }
+
+    /// A home with a project, some folders and a protected preferences file.
+    fn standard() -> Fixture {
+        let f = Fixture::new();
+        f.file("project/package.json", 20, 1);
+        f.file("project/node_modules/pkg/index.js", 60_000, 2);
+        f.file("media/clip.bin", 300_000, 3);
+        f.file("media/small.bin", 5_000, 4);
+        f.file("Documents/notes.txt", 10_000, 5);
+        f.file("Library/Preferences/app.plist", 100, 6);
+        f
+    }
+
+    fn app(&self, remover: Arc<dyn Remover>) -> App {
+        App::new(AppConfig {
+            root: self.home.clone(),
+            home: Some(self.home.clone()),
+            classify: ClassifyConfig {
+                large_file_min: 100_000,
+                home: Some(self.home.clone()),
+                ..ClassifyConfig::default()
+            },
+            scan: ScanOptions::default(),
+            dry_run: false,
+            remover,
+        })
+        .unwrap()
+    }
+
+    /// An app that has finished scanning and refuses to remove anything.
+    fn scanned(&self) -> App {
+        let mut app = self.app(Arc::new(Untouchable));
+        settle(&mut app);
+        app
+    }
+}
+
+/// A remover that must never be called.
+struct Untouchable;
+
+impl Remover for Untouchable {
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        panic!("trash called for {}", path.display())
+    }
+    fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+        panic!("delete called for {}", path.display())
+    }
+}
+
+#[derive(Default)]
+struct Recording {
+    trashed: Mutex<Vec<PathBuf>>,
+    deleted: Mutex<Vec<PathBuf>>,
+}
+
+impl Remover for Recording {
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        self.trashed.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+    fn delete_permanently(&self, path: &Path) -> io::Result<()> {
+        self.deleted.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+fn settle(app: &mut App) {
+    let start = Instant::now();
+    loop {
+        app.pump(Duration::from_millis(20));
+        if !app.is_busy() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "stayed busy");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.pump(Duration::from_millis(20));
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn key(app: &mut App, c: char) {
+    press(app, KeyCode::Char(c));
+}
+
+fn screen_at(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    ui::buffer_to_text(terminal.backend().buffer())
+}
+
+fn screen(app: &mut App) -> String {
+    screen_at(app, 100, 30)
+}
+
+/// The second header line, which ends its breadcrumb with the cursor row.
+fn crumbs(app: &mut App) -> String {
+    screen(app).lines().nth(1).unwrap().to_string()
+}
+
+fn status(app: &mut App) -> String {
+    screen(app).lines().nth(27).unwrap().to_string()
+}
+
+/// Moves the cursor to the row called `name`.
+fn select(app: &mut App, name: &str) {
+    let wanted = format!("▸ {name} ");
+    key(app, 'g');
+    for _ in 0..50 {
+        let line = format!("{} ", crumbs(app));
+        if line.contains(&wanted) {
+            return;
+        }
+        key(app, 'j');
+    }
+    panic!("no row {name}:\n{}", screen(app));
+}
+
+#[track_caller]
+fn assert_has(text: &str, part: &str) {
+    assert!(text.contains(part), "missing {part:?} in:\n{text}");
+}
+
+#[test]
+fn overview_lists_views_and_sorted_children() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    let text = screen(&mut app);
+    for view in [
+        "1 Folders",
+        "2 Large files",
+        "3 Caches",
+        "4 Build artifacts",
+        "5 Old downloads",
+        "6 Duplicates",
+        "7 Marked",
+    ] {
+        assert_has(&text, view);
+    }
+    assert_has(&text, "kB");
+    assert_has(&text, "none");
+    let at = |name: &str| text.find(&format!("[ ] {name} ")).expect(name);
+    assert!(at("media") < at("project"), "{text}");
+    assert_has(&text, "space mark  x review & delete");
+    assert_has(&text, "? help  q quit");
+}
+
+#[test]
+fn narrow_and_too_small_layouts() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    let text = screen_at(&mut app, 80, 24);
+    assert_has(&text, "[1 Folders");
+    assert_has(&text, "2 Large  3 Caches  4 Build");
+    assert!(!text.contains("┌─ View"), "{text}");
+    assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+    let text = screen_at(&mut app, 60, 20);
+    assert_has(&text, "Disklet needs at least 80 × 24 (now 60 × 20)");
+    assert!(!text.contains("Folders"), "{text}");
+}
+
+#[test]
+fn navigation_and_sorting_keep_the_place() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "media");
+    press(&mut app, KeyCode::Right);
+    assert_has(&crumbs(&mut app), "~ ▸ media ▸ clip.bin");
+    press(&mut app, KeyCode::Left);
+    assert_has(&crumbs(&mut app), "~ ▸ media");
+    press(&mut app, KeyCode::Left);
+    assert_has(&crumbs(&mut app), "~ ▸ media");
+
+    select(&mut app, "project");
+    key(&mut app, 's');
+    let line = crumbs(&mut app);
+    assert_has(&line, "~ ▸ project");
+    assert_has(&line, "sorted by name");
+    key(&mut app, 's');
+    let line = crumbs(&mut app);
+    assert_has(&line, "~ ▸ project");
+    assert_has(&line, "sorted by last used");
+}
+
+#[test]
+fn build_artifacts_can_be_marked() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    key(&mut app, '4');
+    // Wide enough for the whole label.
+    assert_has(&screen_at(&mut app, 120, 30), "[ ] project/node_modules");
+    key(&mut app, ' ');
+    let line = status(&mut app);
+    assert_has(&line, "Marked 1 item ");
+    assert_has(&line, "kB will be freed");
+    key(&mut app, '7');
+    let text = screen_at(&mut app, 120, 30);
+    assert_has(&text, "[x] project/node_modules");
+    assert_has(&text, "7 Marked  1");
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+#[test]
+fn marks_absorb_and_are_inherited() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "media");
+    press(&mut app, KeyCode::Right);
+    select(&mut app, "clip.bin");
+    key(&mut app, ' ');
+    press(&mut app, KeyCode::Left);
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Marked 1 item ");
+    select(&mut app, "media");
+    press(&mut app, KeyCode::Right);
+    select(&mut app, "small.bin");
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Already marked as part of media");
+    assert_has(&screen(&mut app), "[x] small.bin");
+    key(&mut app, 'u');
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+#[test]
+fn protected_rows_cannot_be_marked() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "Documents");
+    let text = screen(&mut app);
+    assert_has(&text, " -  Documents");
+    assert_has(&text, "- protected: can't be marked");
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Can't mark Documents: protected");
+
+    select(&mut app, "Library");
+    press(&mut app, KeyCode::Right);
+    select(&mut app, "Preferences");
+    press(&mut app, KeyCode::Right);
+    assert_has(&screen(&mut app), " -  app.plist");
+    key(&mut app, ' ');
+    assert_has(&status(&mut app), "Can't mark app.plist: protected");
+    key(&mut app, 'x');
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+#[test]
+fn dry_run_removes_nothing() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    key(&mut app, 'n');
+    assert_has(screen(&mut app).lines().next().unwrap(), "DRY RUN");
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    let text = screen(&mut app);
+    assert_has(&text, "Would remove 1 item (Move to Trash)");
+    assert_has(&text, "would be freed");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let text = screen(&mut app);
+    assert_has(&text, "Dry run: 1 item would be moved to the Trash");
+    assert_has(&text, "Nothing was removed.");
+    press(&mut app, KeyCode::Enter);
+    assert!(f.home.join("media/clip.bin").exists());
+    assert_has(&status(&mut app), "Marked 1 item ");
+}
+
+#[test]
+fn permanent_delete_needs_the_word() {
+    let f = Fixture::standard();
+    let mut app = f.app(Arc::new(SystemRemover));
+    settle(&mut app);
+    let tree = app.tree();
+    let total = tree.node(tree.root()).size;
+    let media = tree
+        .node(tree.root())
+        .children
+        .iter()
+        .map(|&id| tree.node(id))
+        .find(|n| &*n.name == "media")
+        .unwrap()
+        .size;
+
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    key(&mut app, 'D');
+    assert_has(&screen(&mut app), "Delete 1 item permanently");
+    key(&mut app, 'n');
+    key(&mut app, 'd');
+    key(&mut app, 'x');
+    key(&mut app, 'e');
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.is_busy());
+    let text = screen(&mut app);
+    assert_has(&text, "to confirm:  de_");
+    assert_has(&text, "Dry run is off.");
+    assert!(f.home.join("media").exists());
+    for c in "lete".chars() {
+        key(&mut app, c);
+    }
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_has(&screen(&mut app), "Deleted 1 item permanently");
+    press(&mut app, KeyCode::Esc);
+    assert!(!f.home.join("media").exists());
+    assert!(f.home.join("project/node_modules").exists());
+    let tree = app.tree();
+    assert_eq!(tree.node(tree.root()).size, total - media);
+    assert_has(&status(&mut app), "Nothing marked.");
+    assert_has(&screen(&mut app), &human_size(total - media));
+}
+
+#[test]
+fn trash_mode_calls_trash_once_per_item() {
+    let f = Fixture::standard();
+    let remover = Arc::new(Recording::default());
+    let mut app = f.app(remover.clone());
+    settle(&mut app);
+    for name in ["media", "project"] {
+        select(&mut app, name);
+        key(&mut app, ' ');
+    }
+    key(&mut app, 'x');
+    assert_has(&screen(&mut app), "Move 2 items to Trash");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_has(&screen(&mut app), "Moved 2 items to the Trash");
+    let mut trashed = remover.trashed.lock().unwrap().clone();
+    trashed.sort();
+    assert_eq!(trashed, [f.home.join("media"), f.home.join("project")]);
+    assert!(remover.deleted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn escape_cancels_the_review() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    for permanent in [false, true] {
+        key(&mut app, 'x');
+        if permanent {
+            key(&mut app, 'D');
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(!screen(&mut app).contains("1 item to Trash"));
+        assert_has(&status(&mut app), "Marked 1 item ");
+    }
+    assert!(f.home.join("media/clip.bin").exists());
+}
+
+#[test]
+fn unfinished_marks_cannot_be_confirmed() {
+    let f = Fixture::new();
+    f.file("big/inner/data.bin", 10_000, 1);
+    let mut app = f.app(Arc::new(Recording::default()));
+    // A zero budget applies one event: the root listing, which leaves `big` queued.
+    let start = Instant::now();
+    while !app.pump(Duration::ZERO) {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    key(&mut app, ' ');
+    key(&mut app, 'x');
+    assert_has(&screen(&mut app), "Still scanning 1 of the marked items.");
+    press(&mut app, KeyCode::Enter);
+    key(&mut app, 'D');
+    let text = screen(&mut app);
+    assert_has(&text, "Move 1 item to Trash");
+    assert!(!text.contains("to confirm"), "{text}");
+    settle(&mut app);
+    assert!(!screen(&mut app).contains("Still scanning"));
+}
+
+#[test]
+fn duplicates_are_grouped_and_copies_listed() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin", "c/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    f.file("d/other.bin", 20_000, 8);
+    let mut app = f.scanned();
+    app.set_duplicate_min_size(1);
+    key(&mut app, '6');
+    settle(&mut app);
+    let text = screen(&mut app);
+    assert_has(&text, "copy.bin  ×3");
+    assert_eq!(text.matches("[ ] copy.bin").count(), 1, "{text}");
+    assert!(!text.contains("other.bin  ×"), "{text}");
+    key(&mut app, ' ');
+    assert_has(
+        &status(&mut app),
+        "Open the group and choose which copies to remove",
+    );
+    press(&mut app, KeyCode::Right);
+    let text = screen(&mut app);
+    let sep = std::path::MAIN_SEPARATOR;
+    for dir in ["a", "b", "c"] {
+        assert_has(&text, &format!("[ ] {dir}{sep}copy.bin"));
+    }
+    for _ in 0..3 {
+        key(&mut app, ' ');
+    }
+    assert_has(
+        &status(&mut app),
+        "All copies of copy.bin are marked; none will be kept.",
+    );
+}
+
+#[test]
+fn filter_narrows_and_escape_restores() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    key(&mut app, '/');
+    for c in "MED".chars() {
+        key(&mut app, c);
+    }
+    let text = screen(&mut app);
+    assert_has(&text, "filter: MED_");
+    assert_has(&text, "[ ] media");
+    assert!(!text.contains("[ ] project"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    assert!(!screen(&mut app).contains("[ ] project"));
+    press(&mut app, KeyCode::Esc);
+    let text = screen(&mut app);
+    assert_has(&text, "[ ] project");
+    assert!(!text.contains("filter:"), "{text}");
+}
+
+#[test]
+fn help_opens_and_closes() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    for close in [KeyCode::Char('?'), KeyCode::Esc] {
+        key(&mut app, '?');
+        let text = screen(&mut app);
+        assert_has(&text, "┌─ Help ");
+        assert_has(&text, "Rescan this folder");
+        press(&mut app, close);
+        assert!(!screen(&mut app).contains("┌─ Help "));
+    }
+    assert!(!app.should_quit());
+    key(&mut app, '?');
+    key(&mut app, 'q');
+    assert!(app.should_quit());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_listed_but_never_followed() {
+    let f = Fixture::standard();
+    let outside = f.dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, f.home.join("shortcut")).unwrap();
+    let mut app = f.app(Arc::new(SystemRemover));
+    settle(&mut app);
+    select(&mut app, "shortcut");
+    press(&mut app, KeyCode::Right);
+    assert_has(&crumbs(&mut app), "~ ▸ shortcut");
+    assert!(!screen(&mut app).contains("keep.txt"));
+    key(&mut app, ' ');
+    // The cursor may have moved on; the review lists exactly what was marked.
+    key(&mut app, 'x');
+    assert_has(&screen(&mut app), "~/shortcut");
+    key(&mut app, 'D');
+    for c in "delete".chars() {
+        key(&mut app, c);
+    }
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_has(&screen(&mut app), "Deleted 1 item permanently");
+    assert!(f.home.join("shortcut").symlink_metadata().is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "keep"
+    );
+}
