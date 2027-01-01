@@ -225,8 +225,6 @@ fn classification() {
         names(&tree, Category::OldDownloads),
         ["home/Downloads/old.zip"]
     );
-    assert!(tree.items(Category::Duplicates).is_empty());
-    assert_eq!(tree.category_total(Category::Duplicates), 0);
     assert!(tree.node(find(&tree, "web/node_modules/foo")).in_item);
     assert!(!tree.category_growing(Category::Caches));
 }

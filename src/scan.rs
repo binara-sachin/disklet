@@ -2,16 +2,14 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, Metadata};
+use std::fs::{self, FileType, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender};
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
-
-pub use std::time::Duration;
 
 /// Identifies one walked directory for the lifetime of a [`Scanner`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -28,6 +26,21 @@ pub enum EntryKind {
     Symlink,
     /// Sockets, pipes, devices and the like.
     Other,
+}
+
+impl EntryKind {
+    /// The kind of an entry whose type was read without following links.
+    pub(crate) fn of(file_type: FileType) -> EntryKind {
+        if file_type.is_symlink() {
+            EntryKind::Symlink
+        } else if file_type.is_dir() {
+            EntryKind::Dir
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        }
+    }
 }
 
 /// One entry of a listed directory.
@@ -233,16 +246,7 @@ fn walk<'s>(s: &Scope<'s>, shared: &'s Shared, path: PathBuf, key: DirKey, root_
                     partial = true;
                     continue;
                 };
-                let file_type = meta.file_type();
-                let kind = if file_type.is_symlink() {
-                    EntryKind::Symlink
-                } else if file_type.is_dir() {
-                    EntryKind::Dir
-                } else if file_type.is_file() {
-                    EntryKind::File
-                } else {
-                    EntryKind::Other
-                };
+                let kind = EntryKind::of(meta.file_type());
                 let name = entry.file_name();
                 let mut dir_key = None;
                 let size = if kind == EntryKind::Dir {
@@ -283,12 +287,22 @@ fn walk<'s>(s: &Scope<'s>, shared: &'s Shared, path: PathBuf, key: DirKey, root_
 #[cfg(unix)]
 pub(crate) fn disk_usage(meta: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    meta.blocks() * 512
+    meta.blocks().saturating_mul(512)
 }
 
 /// Bytes the entry occupies on disk.
 #[cfg(not(unix))]
 pub(crate) fn disk_usage(meta: &Metadata) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Cloud placeholders (recall on access, offline) take no space here, and
+        // reading one would download it.
+        const PLACEHOLDER: u32 = 0x0040_0000 | 0x1000;
+        if !meta.is_dir() && meta.file_attributes() & PLACEHOLDER != 0 {
+            return 0;
+        }
+    }
     meta.len()
 }
 

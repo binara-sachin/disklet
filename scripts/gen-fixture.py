@@ -265,6 +265,8 @@ def main(argv=None):
         os.makedirs(root, exist_ok=True)
         os.makedirs(outside, exist_ok=True)
         build_demo(g, root, outside)
+        # render-demo.py only deletes inside a folder carrying this marker.
+        open(os.path.join(root, ".disklet-demo-fixture"), "w").close()
         trees = [root, outside]
     else:
         if args.files < 0:

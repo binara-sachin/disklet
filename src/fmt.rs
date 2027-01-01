@@ -1,6 +1,50 @@
 //! Pure text formatting and parsing helpers.
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// A file name made safe to draw or print: control characters and invisible
+/// direction or zero-width marks become `?`.
+pub fn display_name(name: &OsStr) -> String {
+    name.to_string_lossy()
+        .chars()
+        .map(|c| match c {
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => '?',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// [`display_name`] for a whole path.
+pub fn display_path(path: &Path) -> String {
+    if cfg!(windows) {
+        display_name(strip_verbatim(path.to_path_buf()).as_os_str())
+    } else {
+        display_name(path.as_os_str())
+    }
+}
+
+/// Turns `\\?\C:\...` into `C:\...`, which the Windows trash understands.
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// `1 item`, `5 items`.
+pub fn items_text(count: usize) -> String {
+    let noun = if count == 1 { "item" } else { "items" };
+    format!("{} {noun}", human_count(count as u64))
+}
 
 /// Formats a byte count with decimal units in at most 8 characters.
 pub fn human_size(bytes: u64) -> String {
@@ -32,7 +76,7 @@ pub fn human_count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -142,11 +186,11 @@ pub fn bar(fraction: f64, cells: usize) -> String {
     };
     let eighths = (fraction * cells as f64 * 8.0).round() as usize;
     let mut out = "█".repeat(eighths / 8);
-    if eighths % 8 > 0 {
+    if !eighths.is_multiple_of(8) {
         out.push(PARTIAL[eighths % 8 - 1]);
     }
     let filled = eighths.div_ceil(8);
-    out.extend(std::iter::repeat(' ').take(cells.saturating_sub(filled)));
+    out.extend(std::iter::repeat_n(' ', cells.saturating_sub(filled)));
     out
 }
 
@@ -221,6 +265,23 @@ mod tests {
         );
         assert_eq!(truncate_keep_leaf("abcdefgh", 5), "ab…gh");
         assert_eq!(truncate_keep_leaf("a/abcdefgh", 5).width(), 5);
+    }
+
+    #[test]
+    fn names_are_made_safe() {
+        let name = OsStr::new("a\u{1b}b\nc\u{202E}d\u{9b}e");
+        assert_eq!(display_name(name), "a?b?c?d?e");
+        assert_eq!(display_path(Path::new("x/\u{202E}y")), "x/?y");
+        assert_eq!(items_text(1), "1 item");
+    }
+
+    #[test]
+    fn verbatim_prefix_is_stripped_only_from_drive_paths() {
+        let strip = |p: &str| strip_verbatim(PathBuf::from(p));
+        assert_eq!(strip(r"\\?\C:\a\b"), PathBuf::from(r"C:\a\b"));
+        for kept in [r"\\?\UNC\server\share\a", r"\\?\Volume{1}\a", r"C:\a", "/a"] {
+            assert_eq!(strip(kept), PathBuf::from(kept));
+        }
     }
 
     #[test]

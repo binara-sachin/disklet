@@ -4,9 +4,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::app::{display_name, App, Dupes, Key, View};
+use crate::app::{App, Dupes, Key, View};
 use crate::classify::Category;
-use crate::fmt::{age, bar, human_count, human_size, truncate_keep_leaf, truncate_middle};
+use crate::fmt::{
+    age, bar, display_name, human_count, human_size, truncate_keep_leaf, truncate_middle,
+};
 use crate::model::{NodeId, ScanState};
 use crate::scan::EntryKind;
 

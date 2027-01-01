@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -90,10 +90,9 @@ pub fn find(
     }
 
     let by_len = shared_keys(sized);
-    let total = by_len
-        .iter()
-        .map(|(len, files)| len * files.len() as u64)
-        .sum();
+    let total = by_len.iter().fold(0u64, |sum, (len, files)| {
+        sum.saturating_add(len.saturating_mul(files.len() as u64))
+    });
     let meter = Meter {
         hashed: AtomicU64::new(0),
         total,
@@ -110,7 +109,9 @@ pub fn find(
         files.sort_by(|a, b| a.path.cmp(&b.path));
     }
     found.sort_by(|(a_len, a), (b_len, b)| {
-        let reclaimable = |len: u64, files: &[Candidate]| Reverse(len * (files.len() as u64 - 1));
+        let reclaimable = |len: u64, files: &[Candidate]| {
+            Reverse(len.saturating_mul((files.len() as u64).saturating_sub(1)))
+        };
         reclaimable(*a_len, a)
             .cmp(&reclaimable(*b_len, b))
             .then_with(|| a[0].path.cmp(&b[0].path))
@@ -150,7 +151,11 @@ struct Meter<'a> {
 
 impl Meter<'_> {
     fn add(&self, bytes: u64) {
-        self.hashed.fetch_add(bytes, Ordering::Relaxed);
+        let _ = self
+            .hashed
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |hashed| {
+                Some(hashed.saturating_add(bytes))
+            });
         // A thread that finds the lock taken leaves the reporting to its holder.
         let Ok(mut last) = self.last.try_lock() else {
             return;
@@ -181,7 +186,7 @@ fn identical(
 ) -> Vec<(u64, Vec<Candidate>)> {
     let prefixed: Vec<_> = files
         .into_par_iter()
-        .filter_map(|file| match prefix_hash(&file.path, cancel) {
+        .filter_map(|file| match prefix_hash(&file.path, len, cancel) {
             Ok(hash) => Some((hash, file)),
             Err(_) => {
                 meter.add(len);
@@ -193,7 +198,7 @@ fn identical(
     let count = prefixed.len();
     let by_prefix = shared_keys(prefixed);
     let remaining: usize = by_prefix.iter().map(|(_, g)| g.len()).sum();
-    meter.add(len * (count - remaining) as u64);
+    meter.add(len.saturating_mul(count.saturating_sub(remaining) as u64));
 
     by_prefix
         .into_par_iter()
@@ -220,10 +225,29 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
-fn prefix_hash(path: &Path, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
+/// Opens a candidate, failing unless it is still a regular file of `len` bytes.
+/// On unix a symlink is not followed and a pipe does not block.
+fn open_candidate(path: &Path, len: u64) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() == len {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+fn prefix_hash(path: &Path, len: u64, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
     check(cancel)?;
     let mut prefix = Vec::with_capacity(PREFIX_LEN as usize);
-    File::open(path)?
+    open_candidate(path, len)?
         .take(PREFIX_LEN)
         .read_to_end(&mut prefix)?;
     Ok(blake3::hash(&prefix))
@@ -239,7 +263,7 @@ fn full_hash(
     let mut read = 0u64;
     let result = (|| {
         check(cancel)?;
-        let mut file = File::open(path)?;
+        let mut file = open_candidate(path, len)?;
         let mut buffer = vec![0u8; BUFFER_LEN];
         let mut hasher = blake3::Hasher::new();
         loop {
@@ -251,7 +275,7 @@ fn full_hash(
                 Err(e) => return Err(e),
             };
             hasher.update(&buffer[..n]);
-            read += n as u64;
+            read = read.saturating_add(n as u64);
             if read > len {
                 break;
             }

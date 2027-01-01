@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use disklet::delete::{execute, Method, Outcome, Plan, PlanItem, Remover, Report, SystemRemover};
 use disklet::safety::{Refusal, SafetyContext};
+use disklet::scan::EntryKind;
 use tempfile::TempDir;
 
 fn fixture() -> (TempDir, SafetyContext) {
@@ -21,7 +22,14 @@ fn write(path: &Path) {
 }
 
 fn item(path: PathBuf) -> PlanItem {
+    let kind = match path.symlink_metadata().map(|m| m.file_type()) {
+        Ok(t) if t.is_symlink() => EntryKind::Symlink,
+        Ok(t) if t.is_dir() => EntryKind::Dir,
+        _ => EntryKind::File,
+    };
     PlanItem {
+        id: 0,
+        kind,
         path,
         size: 4,
         files: 1,
@@ -36,7 +44,7 @@ fn run(
     remover: &dyn Remover,
 ) -> Report {
     let plan = Plan::new(paths.into_iter().map(item).collect(), method, dry_run);
-    execute(&plan, ctx, remover, &mut |_, _| {})
+    execute(&plan, ctx, remover, &mut |_| {})
 }
 
 fn outcome<'a>(report: &'a Report, path: &Path) -> &'a Outcome {
@@ -116,7 +124,7 @@ fn permanent_delete_of_a_nested_folder() {
     write(&dir.join("y"));
     let plan = Plan::new(vec![item(dir.clone())], Method::Permanent, false);
 
-    let report = execute(&plan, &ctx, &SystemRemover, &mut |_, _| {});
+    let report = execute(&plan, &ctx, &SystemRemover, &mut |_| {});
 
     assert!(!dir.exists());
     assert!(ctx.root().join("project").exists());

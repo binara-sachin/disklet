@@ -2,18 +2,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use disklet::app::{App, AppConfig};
 use disklet::classify::{Category, Classifier};
 use disklet::cli::Args;
 use disklet::delete::{Remover, SystemRemover};
-use disklet::fmt::{human_count, human_size};
+use disklet::fmt::{display_name, display_path, human_count, human_size, items_text};
 use disklet::model::Tree;
-use disklet::scan::{Duration, ScanEvent, Scanner};
+use disklet::scan::{ScanEvent, Scanner};
 use disklet::ui;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 
 /// Time spent applying scan results between two looks at the keyboard.
@@ -25,11 +25,11 @@ fn main() -> ExitCode {
     let root = match requested.canonicalize() {
         Ok(path) if path.is_dir() => path,
         Ok(_) => {
-            eprintln!("disklet: {} is not a directory", requested.display());
+            eprintln!("disklet: {} is not a directory", display_path(&requested));
             return ExitCode::from(2);
         }
         Err(err) => {
-            eprintln!("disklet: cannot open {}: {err}", requested.display());
+            eprintln!("disklet: cannot open {}: {err}", display_path(&requested));
             return ExitCode::from(2);
         }
     };
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Set to `1` to let `--render-once` remove files.
+/// Set to `1` to let `--render-once` remove files, in debug builds only.
 const ALLOW_SCRIPTED_REMOVAL: &str = "DISKLET_ALLOW_SCRIPTED_REMOVAL";
 
 /// The remover of a scripted run that may not remove anything.
@@ -119,17 +119,18 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
     Ok(())
 }
 
-/// Pumps until nothing is running, or until `limit` has passed.
-fn settle(app: &mut App, limit: Option<Duration>) {
+/// Pumps until nothing is running, or until `limit` has passed. False on timeout.
+fn settle(app: &mut App, limit: Duration) -> bool {
     let start = Instant::now();
     loop {
         app.pump(PUMP_BUDGET);
-        if !app.is_busy() || limit.is_some_and(|limit| start.elapsed() >= limit) {
+        if !app.is_busy() || start.elapsed() >= limit {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     app.pump(PUMP_BUDGET);
+    !app.is_busy()
 }
 
 fn key_code(name: &str) -> Option<KeyCode> {
@@ -168,11 +169,14 @@ fn render_once(
     let mut keys = Vec::new();
     for name in args.keys.as_deref().unwrap_or("").split_whitespace() {
         let code = key_code(name).ok_or_else(|| {
+            let name = display_name(name.as_ref());
             io::Error::new(io::ErrorKind::InvalidInput, format!("unknown key '{name}'"))
         })?;
         keys.push(code);
     }
-    let mut app = if std::env::var_os(ALLOW_SCRIPTED_REMOVAL).is_some_and(|v| v == "1") {
+    let allowed = cfg!(debug_assertions)
+        && std::env::var_os(ALLOW_SCRIPTED_REMOVAL).is_some_and(|v| v == "1");
+    let mut app = if allowed {
         new_app(args, root, Arc::new(SystemRemover))?
     } else {
         let mut app = new_app(args, root, Arc::new(NoRemoval))?;
@@ -180,12 +184,14 @@ fn render_once(
         app
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-    settle(&mut app, None);
+    if !settle(&mut app, Duration::from_secs(120)) {
+        return Err(io::Error::other("scan did not finish"));
+    }
     // Drawing between keys tells the app how many rows fit.
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     for code in keys {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-        settle(&mut app, Some(Duration::from_secs(30)));
+        settle(&mut app, Duration::from_secs(30));
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
     }
     write!(out, "{}", ui::buffer_to_text(terminal.backend().buffer()))
@@ -208,7 +214,7 @@ fn summary(args: &Args, root: PathBuf, out: &mut impl Write) -> io::Result<()> {
     }
 
     let top = tree.node(tree.root());
-    writeln!(out, "{}", tree.root_path().display())?;
+    writeln!(out, "{}", display_path(tree.root_path()))?;
     writeln!(
         out,
         "  {} in {} files, scanned in {:.1}s",
@@ -233,11 +239,10 @@ fn summary(args: &Args, root: PathBuf, out: &mut impl Write) -> io::Result<()> {
             .count();
         writeln!(
             out,
-            "  {:<18}{:>8}   {} {}",
+            "  {:<18}{:>8}   {}",
             cat.label(),
             human_size(tree.category_total(cat)),
-            human_count(count as u64),
-            if count == 1 { "item" } else { "items" }
+            items_text(count)
         )?;
     }
 
@@ -253,7 +258,7 @@ fn summary(args: &Args, root: PathBuf, out: &mut impl Write) -> io::Result<()> {
             out,
             "  {:>8}  {}",
             human_size(node.size),
-            node.name.to_string_lossy()
+            display_name(&node.name)
         )?;
     }
     Ok(())

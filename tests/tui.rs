@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use disklet::app::{App, AppConfig};
 use disklet::classify::ClassifyConfig;
 use disklet::delete::{Remover, SystemRemover};
@@ -13,6 +12,7 @@ use disklet::fmt::human_size;
 use disklet::scan::ScanOptions;
 use disklet::ui;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use tempfile::TempDir;
 

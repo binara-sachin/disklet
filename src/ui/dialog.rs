@@ -6,7 +6,7 @@ use ratatui::style::{Color, Style};
 
 use crate::app::App;
 use crate::delete::{Method, Outcome, Report};
-use crate::fmt::{human_count, human_size, truncate_middle};
+use crate::fmt::{human_count, human_size, items_text, truncate_middle};
 
 use super::{
     badge, bold, fg, pad, pad_left, plain, put, root_name, spans, tilde, width_of, Layout,
@@ -113,7 +113,7 @@ pub(super) fn confirm(
         Method::Trash
     };
     let plan = app.plan(method);
-    let count = App::items_text(plan.items.len());
+    let count = items_text(plan.items.len());
     let title = match (dry, permanent) {
         (false, false) => format!("Move {count} to Trash"),
         (false, true) => format!("Delete {count} permanently"),
@@ -180,7 +180,7 @@ pub(super) fn confirm(
         tail.push(line(
             format!(
                 "  !!  {} can't be removed and will be skipped",
-                App::items_text(refused)
+                items_text(refused)
             ),
             fg(Color::Yellow).patch(bold()),
         ));
@@ -324,7 +324,7 @@ pub(super) fn removing(buf: &mut Buffer, layout: Layout, done: usize, total: usi
 
 pub(super) fn result(buf: &mut Buffer, app: &App, layout: Layout, report: &Report) {
     let count = report.removed_count();
-    let items = App::items_text(count);
+    let items = items_text(count);
     let size = human_size(report.freed_bytes());
     let (title, freed) = match (report.dry_run, report.method) {
         (false, Method::Trash) => (

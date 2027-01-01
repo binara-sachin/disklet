@@ -5,6 +5,7 @@
 //! that must pass immediately before anything is removed.
 
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::LazyLock;
 
 /// Why a path may not be removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,10 @@ pub enum Refusal {
     EscapesViaSymlink,
     /// The folder is where another filesystem is mounted.
     MountPoint,
+    /// Another user could swap a folder on the way to the item.
+    SharedFolder,
+    /// The item is no longer the kind of entry that was scanned.
+    Changed,
 }
 
 impl std::fmt::Display for Refusal {
@@ -42,6 +47,10 @@ impl std::fmt::Display for Refusal {
                 f.write_str("a symlink leads this path outside the scan root")
             }
             Refusal::MountPoint => f.write_str("this folder is a mount point"),
+            Refusal::SharedFolder => {
+                f.write_str("another user could change this path; not removed")
+            }
+            Refusal::Changed => f.write_str("it changed since the scan; rescan and try again"),
         }
     }
 }
@@ -72,6 +81,8 @@ const SYSTEM_SUBTREES: &[&str] = &[
     "lib32",
     "lib64",
     "Library",
+    "var/log",
+    "private/var/log",
     "var/lib",
     "var/db",
     "var/root",
@@ -83,6 +94,7 @@ const SYSTEM_SUBTREES: &[&str] = &[
 const SYSTEM_EXACT: &[&str] = &[
     "Applications",
     "Users",
+    "Users/Shared",
     "home",
     "root",
     "Volumes",
@@ -97,10 +109,21 @@ const SYSTEM_EXACT: &[&str] = &[
     "media",
     "snap",
     "usr/local",
+    "efi",
+    "run",
+    "srv",
+    "nix",
 ];
 
 /// Windows folders (under any drive) protected together with everything inside them.
-const WINDOWS_SUBTREES: &[&str] = &["Windows", "Program Files", "Program Files (x86)"];
+const WINDOWS_SUBTREES: &[&str] = &[
+    "Windows",
+    "Program Files",
+    "Program Files (x86)",
+    "ProgramData",
+    "$Recycle.Bin",
+    "System Volume Information",
+];
 
 /// Windows folders (under any drive) that are protected themselves only.
 const WINDOWS_EXACT: &[&str] = &["Users"];
@@ -121,6 +144,11 @@ const HOME_EXACT: &[&str] = &[
     ".local",
     ".local/share",
     "Library/Application Support",
+    "AppData",
+    "AppData/Roaming",
+    "AppData/Local",
+    "AppData/LocalLow",
+    "OneDrive",
 ];
 
 /// Home-relative folders protected together with everything inside them.
@@ -181,18 +209,46 @@ fn parts(path: &Path) -> Parts {
     parts
 }
 
-/// Splits a `/`-separated rule into folded names.
-fn rule(spec: &str) -> Vec<Vec<u8>> {
+/// A `/`-separated rule split into folded names.
+type Rule = Vec<Vec<u8>>;
+
+fn rule(spec: &str) -> Rule {
     spec.split('/').map(|name| fold(name.as_bytes())).collect()
 }
 
-fn is_exactly(names: &[Vec<u8>], spec: &str) -> bool {
-    names == rule(spec).as_slice()
+fn split(specs: &[&str]) -> Vec<Rule> {
+    specs.iter().map(|spec| rule(spec)).collect()
 }
 
-fn is_within(names: &[Vec<u8>], spec: &str) -> bool {
-    names.starts_with(&rule(spec))
+/// The rule tables above, split once.
+struct Rules {
+    system_subtrees: Vec<Rule>,
+    system_exact: Vec<Rule>,
+    windows_subtrees: Vec<Rule>,
+    windows_exact: Vec<Rule>,
+    home_exact: Vec<Rule>,
+    home_subtrees: Vec<(Rule, &'static str)>,
+    usr: Rule,
+    usr_local: Rule,
+    users: Rule,
+    home: Rule,
 }
+
+static RULES: LazyLock<Rules> = LazyLock::new(|| Rules {
+    system_subtrees: split(SYSTEM_SUBTREES),
+    system_exact: split(SYSTEM_EXACT),
+    windows_subtrees: split(WINDOWS_SUBTREES),
+    windows_exact: split(WINDOWS_EXACT),
+    home_exact: split(HOME_EXACT),
+    home_subtrees: HOME_SUBTREES
+        .iter()
+        .map(|&(spec, reason)| (rule(spec), reason))
+        .collect(),
+    usr: rule("usr"),
+    usr_local: rule("usr/local"),
+    users: rule("Users"),
+    home: rule("home"),
+});
 
 fn home_reason(path: &Parts, home: &Parts) -> Option<&'static str> {
     if !home.rooted || path.prefix != home.prefix {
@@ -205,16 +261,36 @@ fn home_reason(path: &Parts, home: &Parts) -> Option<&'static str> {
         return Some(HOLDS_HOME);
     }
     let relative = path.names.strip_prefix(home.names.as_slice())?;
-    if let Some((_, reason)) = HOME_SUBTREES
+    if let Some((_, reason)) = RULES
+        .home_subtrees
         .iter()
-        .find(|(spec, _)| is_within(relative, spec))
+        .find(|(rule, _)| relative.starts_with(rule))
     {
         return Some(reason);
     }
-    HOME_EXACT
+    RULES
+        .home_exact
         .iter()
-        .any(|spec| is_exactly(relative, spec))
+        .any(|rule| relative == rule.as_slice())
         .then_some(STANDARD)
+}
+
+/// The home folder of whichever user `path` is in, going by the usual layouts:
+/// `/Users/<name>`, `/home/<name>` and `<drive>:\Users\<name>`.
+fn user_home(path: &Parts) -> Option<Parts> {
+    let names = path.names.get(..2)?;
+    let parent = &names[..1];
+    let users = parent == RULES.users.as_slice();
+    let found = if path.prefix.is_empty() {
+        users || parent == RULES.home.as_slice()
+    } else {
+        users && path.prefix.ends_with(b":")
+    };
+    found.then(|| Parts {
+        prefix: path.prefix.clone(),
+        rooted: true,
+        names: names.to_vec(),
+    })
 }
 
 fn system_reason(path: &Parts) -> Option<&'static str> {
@@ -222,20 +298,18 @@ fn system_reason(path: &Parts) -> Option<&'static str> {
     if names.is_empty() {
         return Some("filesystem root");
     }
+    let within = |rules: &[Rule]| rules.iter().any(|rule| names.starts_with(rule));
+    let exactly = |rules: &[Rule]| rules.iter().any(|rule| names == rule.as_slice());
     // Only Windows paths have a prefix.
-    if !path.prefix.is_empty()
-        && (WINDOWS_SUBTREES.iter().any(|s| is_within(names, s))
-            || WINDOWS_EXACT.iter().any(|s| is_exactly(names, s)))
+    if !path.prefix.is_empty() && (within(&RULES.windows_subtrees) || exactly(&RULES.windows_exact))
     {
         return Some(SYSTEM);
     }
     // Everything under `/usr` is protected except the contents of `/usr/local`.
-    if is_within(names, "usr") && !is_within(names, "usr/local") {
+    if names.starts_with(&RULES.usr) && !names.starts_with(&RULES.usr_local) {
         return Some(SYSTEM);
     }
-    (SYSTEM_SUBTREES.iter().any(|s| is_within(names, s))
-        || SYSTEM_EXACT.iter().any(|s| is_exactly(names, s)))
-    .then_some(SYSTEM)
+    (within(&RULES.system_subtrees) || exactly(&RULES.system_exact)).then_some(SYSTEM)
 }
 
 /// Returns why `path` must never be removed, if so. Lexical only; `path` should be absolute.
@@ -246,6 +320,7 @@ pub fn protected_reason(path: &Path, home: Option<&Path>) -> Option<&'static str
     }
     home.and_then(|home| home_reason(&path, &parts(home)))
         .or_else(|| system_reason(&path))
+        .or_else(|| user_home(&path).and_then(|home| home_reason(&path, &home)))
 }
 
 /// True if the path has a `.` or `..` component, or a trailing separator.
@@ -346,8 +421,57 @@ impl SafetyContext {
             return Err(Refusal::IsRoot);
         }
         self.protected(&real)?;
-        check_mount_point(&real_parent, &real)
+        check_mount_point(&real_parent, &real)?;
+        check_shared_folders(&real_parent, &real)
     }
+}
+
+/// Refuses an item if another user could swap any part of the way to it between
+/// this check and the removal. `parent` is the canonical parent of `item`.
+#[cfg(unix)]
+fn check_shared_folders(parent: &Path, item: &Path) -> Result<(), Refusal> {
+    use std::os::unix::fs::MetadataExt;
+
+    let stat = |p: &Path| p.symlink_metadata().map_err(|_| Refusal::Missing);
+    let (euid, egid) = (effective_uid(), effective_gid());
+    let trusted = |uid: u32| uid == euid || uid == 0;
+    let mut next = item;
+    for dir in parent.ancestors() {
+        let meta = stat(dir)?;
+        if !trusted(meta.uid()) {
+            return Err(Refusal::SharedFolder);
+        }
+        let mode = meta.mode();
+        // Members of these groups are trusted: root's group, the macOS admin group (its
+        // members can become root anyway), and our own group unless we are root.
+        let gid = meta.gid();
+        let trusted_group =
+            gid == 0 || (cfg!(target_os = "macos") && gid == 80) || (gid == egid && euid != 0);
+        let open = mode & 0o002 != 0 || (mode & 0o020 != 0 && !trusted_group);
+        // In a sticky folder only an entry's owner (or the folder's) can replace it.
+        if open && (mode & 0o1000 == 0 || !trusted(stat(next)?.uid())) {
+            return Err(Refusal::SharedFolder);
+        }
+        next = dir;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_shared_folders(_parent: &Path, _item: &Path) -> Result<(), Refusal> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory of ours.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn effective_gid() -> u32 {
+    // SAFETY: `getegid` takes no arguments, cannot fail and touches no memory of ours.
+    unsafe { libc::getegid() }
 }
 
 /// Refuses a real directory that is on a different filesystem from its parent.
@@ -442,6 +566,20 @@ mod tests {
             "/private/var/root/x",
             "/Users/sam/.Trash/x",
             "/Users/sam/.local/share/Trash/x",
+            "/Users/other",
+            "/Users/Shared",
+            "/efi",
+            "/run",
+            "/srv",
+            "/nix",
+            "/var/log",
+            "/var/log/x",
+            "/private/var/log/x",
+            "/Users/sam/AppData",
+            "/Users/sam/AppData/Roaming",
+            "/Users/sam/AppData/Local",
+            "/Users/sam/AppData/LocalLow",
+            "/Users/sam/OneDrive",
         ];
         for path in refused {
             assert!(protected(path), "{path} should be protected");
@@ -456,7 +594,11 @@ mod tests {
             "/Volumes/disk/x",
             "/opt/x",
             "/usrx",
-            "/Users/other",
+            "/Users/Shared/x",
+            "/Users/other/project",
+            "/srv/x",
+            "/Users/sam/AppData/Local/Temp",
+            "/Users/sam/OneDrive/x",
             "/Users/sam/Documents/a.txt",
             "/Users/sam/Library/Caches/foo",
             "/Users/sam/Library/Application Support/app",
@@ -466,6 +608,20 @@ mod tests {
         for path in allowed {
             assert!(!protected(path), "{path} should be removable");
         }
+    }
+
+    #[test]
+    fn every_users_home_gets_the_home_rules() {
+        let reason = |p: &str| protected_reason(Path::new(p), Some(Path::new("/root")));
+        for path in [
+            "/home/alice",
+            "/home/alice/Documents",
+            "/home/alice/.ssh/x",
+            "/Users/other/Library/Keychains/x",
+        ] {
+            assert!(reason(path).is_some(), "{path}");
+        }
+        assert_eq!(reason("/home/alice/project/target"), None);
     }
 
     #[test]
@@ -494,6 +650,11 @@ mod tests {
             r"d:\program files\x",
             r"\\?\C:\Program Files (x86)",
             r"C:\Users",
+            r"C:\ProgramData\x",
+            r"C:\$Recycle.Bin\x",
+            r"C:\System Volume Information",
+            r"C:\Users\other",
+            r"C:\Users\other\AppData\Local",
         ] {
             assert!(protected_reason(Path::new(path), None).is_some(), "{path}");
         }
@@ -533,6 +694,32 @@ mod tests {
         );
         assert_eq!(ctx.is_markable(&root), Err(Refusal::IsRoot));
         assert_eq!(ctx.is_markable(&root.join("file.txt")), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_others_can_write_to_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = SafetyContext::new(tmp.path(), None).unwrap();
+        let shared = ctx.root().join("shared");
+        std::fs::create_dir_all(shared.join("sub")).unwrap();
+        let item = shared.join("sub/file");
+        std::fs::write(&item, b"x").unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        chmod(0o755);
+        assert_eq!(ctx.check(&item), Ok(()));
+        chmod(0o777);
+        let open = ctx.check(&item);
+        chmod(0o1777);
+        let sticky = ctx.check(&item);
+        chmod(0o755);
+        assert_eq!(open, Err(Refusal::SharedFolder));
+        assert_eq!(sticky, Ok(()));
     }
 
     #[test]

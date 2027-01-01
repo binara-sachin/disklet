@@ -422,6 +422,5 @@ mod tests {
         let downloads = Path::new("/h/Downloads");
         assert!(c.classify_dir(downloads, false, &entries)[0].old_download);
         assert!(!c.classify_dir(downloads, true, &entries)[0].old_download);
-        assert_eq!(Category::ALL[4].label(), "Duplicates");
     }
 }

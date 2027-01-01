@@ -136,14 +136,20 @@ impl Tree {
         self.nodes.len()
     }
 
+    /// The parents of a node, nearest first.
+    pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(self.node(id).parent, |&up| self.node(up).parent)
+    }
+
     /// Full path of a node.
     pub fn path(&self, id: NodeId) -> PathBuf {
-        let mut names = Vec::new();
-        let mut current = self.node(id);
-        while let Some(parent) = current.parent {
-            names.push(&current.name);
-            current = self.node(parent);
-        }
+        let names: Vec<_> = std::iter::once(id)
+            .chain(self.ancestors(id))
+            .map(|n| self.node(n))
+            // The root's name is already in `root_path`.
+            .filter(|n| n.parent.is_some())
+            .map(|n| &n.name)
+            .collect();
         let mut path = self.root_path.clone();
         path.extend(names.iter().rev().map(|n| &***n));
         path
@@ -175,8 +181,8 @@ impl Tree {
             let child = NodeId(self.nodes.len() as u32);
             let is_dir = entry.kind == EntryKind::Dir;
             let key = entry.dir_key.filter(|_| is_dir);
-            size += entry.size;
-            files += u64::from(!is_dir);
+            size = size.saturating_add(entry.size);
+            files = files.saturating_add(u64::from(!is_dir));
             let skipped = is_dir && key.is_none();
             unknown += u32::from(skipped);
             pending += u32::from(key.is_some());
@@ -217,14 +223,11 @@ impl Tree {
             self.nodes[dir].children.push(child);
         }
 
-        let mut up = Some(id);
-        while let Some(node) = up {
-            let node = &mut self.nodes[node.0 as usize];
-            node.size += size;
-            node.files += files;
-            node.unknown += unknown;
-            up = node.parent;
-        }
+        self.adjust_up(id, |node| {
+            node.size = node.size.saturating_add(size);
+            node.files = node.files.saturating_add(files);
+            node.unknown = node.unknown.saturating_add(unknown);
+        });
 
         self.info[dir].listed = true;
         self.info[dir].pending += pending;
@@ -263,21 +266,12 @@ impl Tree {
         let unknown = node.unknown;
 
         self.nodes[parent.0 as usize].children.retain(|&c| c != id);
-        let mut up = Some(parent);
-        while let Some(ancestor) = up {
-            let ancestor = &mut self.nodes[ancestor.0 as usize];
-            ancestor.size = ancestor.size.saturating_sub(size);
-            ancestor.files = ancestor.files.saturating_sub(files);
-            ancestor.unknown = ancestor.unknown.saturating_sub(unknown);
-            up = ancestor.parent;
-        }
-
-        let mut stack = vec![id];
-        while let Some(next) = stack.pop() {
-            let node = &mut self.nodes[next.0 as usize];
-            node.removed = true;
-            stack.extend_from_slice(&node.children);
-        }
+        self.adjust_up(parent, |node| {
+            node.size = node.size.saturating_sub(size);
+            node.files = node.files.saturating_sub(files);
+            node.unknown = node.unknown.saturating_sub(unknown);
+        });
+        self.mark_removed(vec![id]);
 
         if !was_done {
             self.child_completed(parent);
@@ -291,23 +285,28 @@ impl Tree {
             return;
         }
         let was_done = self.is_done(id);
-        // Not Done while its children go, so their removal cannot complete it.
         self.info[index].listed = false;
-        for child in self.nodes[index].children.clone() {
-            self.remove(child);
+        let children = std::mem::take(&mut self.nodes[index].children);
+        let (mut size, mut files, mut unknown) = (0u64, 0u64, 0u32);
+        for &child in &children {
+            let child = &self.nodes[child.0 as usize];
+            size = size.saturating_add(child.size);
+            files = files.saturating_add(child.files);
+            unknown = unknown.saturating_add(child.unknown);
         }
+        self.mark_removed(children);
+        self.adjust_up(id, |node| {
+            node.size = node.size.saturating_sub(size);
+            node.files = node.files.saturating_sub(files);
+            node.unknown = node.unknown.saturating_sub(unknown);
+        });
         if let Some(old) = self.info[index].key {
             self.keys[old.0 as usize] = None;
         }
         self.info[index].pending = 0;
         self.nodes[index].state = ScanState::Queued;
         if self.nodes[index].error || self.nodes[index].skipped {
-            let mut up = Some(id);
-            while let Some(node) = up {
-                let node = &mut self.nodes[node.0 as usize];
-                node.unknown = node.unknown.saturating_sub(1);
-                up = node.parent;
-            }
+            self.adjust_up(id, |node| node.unknown = node.unknown.saturating_sub(1));
         }
         self.nodes[index].error = false;
         self.nodes[index].skipped = false;
@@ -318,7 +317,7 @@ impl Tree {
             let mut up = self.nodes[index].parent;
             while let Some(ancestor) = up {
                 let a = ancestor.0 as usize;
-                self.info[a].pending += 1;
+                self.info[a].pending = self.info[a].pending.saturating_add(1);
                 if self.nodes[a].state != ScanState::Done {
                     break;
                 }
@@ -335,7 +334,8 @@ impl Tree {
 
     /// Total size of the category's remaining items.
     pub fn category_total(&self, cat: Category) -> u64 {
-        self.live_items(cat).map(|n| n.size).sum()
+        self.live_items(cat)
+            .fold(0, |sum, n| sum.saturating_add(n.size))
     }
 
     /// True while the category's total may still change.
@@ -348,6 +348,25 @@ impl Tree {
             .iter()
             .map(|&id| self.node(id))
             .filter(|n| !n.removed)
+    }
+
+    /// Applies `change` to `id` and to every ancestor.
+    fn adjust_up(&mut self, id: NodeId, mut change: impl FnMut(&mut Node)) {
+        let mut up = Some(id);
+        while let Some(next) = up {
+            let node = &mut self.nodes[next.0 as usize];
+            change(node);
+            up = node.parent;
+        }
+    }
+
+    /// Marks the given nodes and everything beneath them as removed.
+    fn mark_removed(&mut self, mut stack: Vec<NodeId>) {
+        while let Some(next) = stack.pop() {
+            let node = &mut self.nodes[next.0 as usize];
+            node.removed = true;
+            stack.extend_from_slice(&node.children);
+        }
     }
 
     fn bind(&mut self, key: DirKey, id: NodeId) {
@@ -467,6 +486,24 @@ mod tests {
         assert_eq!(t.node(t.root()).size, 1);
         t.apply(batch(4, Vec::new()));
         assert!(t.is_scan_complete());
+    }
+
+    #[test]
+    fn resetting_a_huge_folder_is_fast() {
+        let mut t = tree();
+        t.apply(batch(0, vec![entry("a", 1, Some(1))]));
+        let files = (0..50_000).map(|i| entry(&format!("f{i}"), 2, None));
+        t.apply(batch(1, files.collect()));
+        let a = t.node(t.root()).children[0];
+        assert_eq!(t.node(t.root()).size, 100_001);
+        let first = t.node(a).children[0];
+
+        let started = std::time::Instant::now();
+        t.reset_subtree(a, DirKey(2));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(t.node(first).removed && t.node(a).children.is_empty());
+        assert_eq!((t.node(t.root()).size, t.node(t.root()).files), (1, 0));
+        assert_eq!((t.node(a).size, t.node(a).files), (1, 0));
     }
 
     #[test]

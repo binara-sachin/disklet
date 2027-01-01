@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Render docs/assets/demo.gif from the app's own text frames.
 
-Usage: python3 scripts/render-demo.py <fresh demo fixture dir> docs/assets/demo.gif
+Usage: python3 scripts/render-demo.py <fresh demo fixture dir> docs/assets/demo.gif [binary]
 
-Needs Pillow and a release build. The fixture must come from
+Needs Pillow and a debug build (release builds never remove files in scripted
+runs); the binary defaults to ./target/debug/disklet. The fixture must come from
 `scripts/gen-fixture.py demo`; the last steps DELETE three folders inside it,
 so never point this at anything else. Colours are approximated from the text.
 """
 import subprocess, os, sys
 from PIL import Image, ImageDraw, ImageFont
-B='./target/release/disklet'; D=sys.argv[1]; OUT=sys.argv[2]
+D=sys.argv[1]; OUT=sys.argv[2]; B=sys.argv[3] if len(sys.argv)>3 else './target/debug/disklet'
+if not os.path.isfile(os.path.join(D,'.disklet-demo-fixture')):
+    print(f'render-demo: {D} was not made by scripts/gen-fixture.py demo; refusing',file=sys.stderr)
+    sys.exit(2)
 COLS,ROWS=100,30
 font=ImageFont.truetype('/System/Library/Fonts/Menlo.ttc',15,index=0)
 bold=ImageFont.truetype('/System/Library/Fonts/Menlo.ttc',15,index=1)

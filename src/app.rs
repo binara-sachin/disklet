@@ -2,19 +2,18 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::classify::{Category, Classifier, ClassifyConfig};
 use crate::delete::{self, Method, Outcome, Plan, PlanItem, Remover, Report};
 use crate::dupes::{self, DupeEvent, Group};
-use crate::fmt::human_count;
+use crate::fmt::display_name;
 use crate::model::{NodeId, Tree};
 use crate::safety::{Refusal, SafetyContext};
 use crate::scan::{unix_secs, EntryKind, ScanEvent, ScanOptions, Scanner};
@@ -198,14 +197,6 @@ pub struct App {
     dry_run_locked: bool,
     /// Folders to rescan once the scanner is idle.
     rescans: Vec<NodeId>,
-}
-
-/// A file name made safe to draw.
-pub(crate) fn display_name(name: &OsStr) -> String {
-    name.to_string_lossy()
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
 }
 
 fn disk_space(path: &Path) -> Option<(u64, u64)> {
@@ -812,6 +803,8 @@ impl App {
             .map(|&id| {
                 let node = self.tree.node(id);
                 PlanItem {
+                    id: id.0,
+                    kind: node.kind,
                     path: self.tree.path(id),
                     size: node.size,
                     files: node.files,
@@ -921,7 +914,7 @@ impl App {
             dry_run: plan.dry_run,
         });
         std::thread::spawn(move || {
-            let report = delete::execute(&plan, &safety, &*remover, &mut |done, _| {
+            let report = delete::execute(&plan, &safety, &*remover, &mut |done| {
                 let _ = tx.send(Removal::Progress(done));
             });
             let _ = tx.send(Removal::Finished(report));
@@ -1114,12 +1107,6 @@ impl App {
             KeyCode::Char('q') => self.quit(),
             _ => {}
         }
-    }
-
-    /// `1 item`, `5 items`.
-    pub(crate) fn items_text(count: usize) -> String {
-        let noun = if count == 1 { "item" } else { "items" };
-        format!("{} {noun}", human_count(count as u64))
     }
 }
 

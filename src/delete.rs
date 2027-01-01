@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::safety::{Refusal, SafetyContext};
+use crate::scan::EntryKind;
 
 /// How items are removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,10 @@ pub enum Method {
 /// One file, folder or link to remove.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanItem {
+    /// Opaque tag the caller gets back with the result.
+    pub id: u32,
+    /// Kind of entry that was scanned; anything else found at `path` is refused.
+    pub kind: EntryKind,
     /// Path under the canonical scan root.
     pub path: PathBuf,
     /// Size in bytes.
@@ -91,7 +96,19 @@ impl Remover for SystemRemover {
     #[cfg(not(target_os = "macos"))]
     fn trash(&self, path: &Path) -> io::Result<()> {
         #[cfg(windows)]
-        let path = &strip_verbatim(path.to_path_buf());
+        let path = &{
+            if changes_without_verbatim(path) {
+                return Err(io::Error::other(
+                    "this name cannot be moved to the Recycle Bin safely; use permanent delete (D)",
+                ));
+            }
+            crate::fmt::strip_verbatim(path.to_path_buf())
+        };
+        #[cfg(unix)]
+        {
+            let data = dirs::data_dir().or_else(dirs::home_dir);
+            check_trash_volume(path, data.as_deref())?;
+        }
         trash::delete(path).map_err(io::Error::other)
     }
 
@@ -112,15 +129,48 @@ impl Remover for SystemRemover {
     }
 }
 
-/// Turns `\\?\C:\...` into `C:\...`, which the Windows trash understands.
+/// True if Windows would read some name in `path` differently without the `\\?\` prefix.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
-            return PathBuf::from(rest);
-        }
+fn changes_without_verbatim(path: &Path) -> bool {
+    path.to_string_lossy().split(['\\', '/']).any(|name| {
+        let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || matches!(
+                stem.as_bytes(),
+                [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            );
+        device || name.ends_with(['.', ' '])
+    })
+}
+
+/// Refuses to trash an item whose volume is not the one the home Trash is on.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn check_trash_volume(item: &Path, data_dir: Option<&Path>) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // The data folder may not exist yet; it will be made on its ancestor's volume.
+    let trash = data_dir
+        .and_then(|dir| dir.ancestors().find_map(|dir| dir.metadata().ok()))
+        .ok_or_else(other_volume_error)?;
+    let parent = item.parent().unwrap_or(item).symlink_metadata()?;
+    same_volume(trash.dev(), parent.dev())
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn same_volume(trash_dev: u64, item_dev: u64) -> io::Result<()> {
+    if trash_dev == item_dev {
+        Ok(())
+    } else {
+        Err(other_volume_error())
     }
-    path
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn other_volume_error() -> io::Error {
+    io::Error::other("no safe Trash on this volume; use permanent delete (D)")
 }
 
 /// What happened to one item.
@@ -139,6 +189,8 @@ pub enum Outcome {
 /// An item together with its outcome.
 #[derive(Debug, Clone)]
 pub struct ItemResult {
+    /// The [`PlanItem::id`] of the item.
+    pub id: u32,
     /// The item from the plan.
     pub item: PlanItem,
     /// What happened to it.
@@ -176,25 +228,26 @@ impl Report {
 
     /// Number of items refused or failed.
     pub fn failed_count(&self) -> usize {
-        self.results.len() - self.removed_count()
+        self.results.len().saturating_sub(self.removed_count())
     }
 }
 
-/// Runs the plan, calling `on_progress(done_so_far, result)` after each item.
+/// Runs the plan, calling `on_progress(done_so_far)` after each item.
 pub fn execute(
     plan: &Plan,
     ctx: &SafetyContext,
     remover: &dyn Remover,
-    on_progress: &mut dyn FnMut(usize, &ItemResult),
+    on_progress: &mut dyn FnMut(usize),
 ) -> Report {
     let mut results = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
         let result = ItemResult {
+            id: item.id,
             item: item.clone(),
-            outcome: remove_one(&item.path, plan, ctx, remover),
+            outcome: remove_one(item, plan, ctx, remover),
         };
-        on_progress(results.len() + 1, &result);
         results.push(result);
+        on_progress(results.len());
     }
     Report {
         results,
@@ -204,9 +257,15 @@ pub fn execute(
 }
 
 /// The only place a [`Remover`] is called.
-fn remove_one(path: &Path, plan: &Plan, ctx: &SafetyContext, remover: &dyn Remover) -> Outcome {
+fn remove_one(item: &PlanItem, plan: &Plan, ctx: &SafetyContext, remover: &dyn Remover) -> Outcome {
+    let path = item.path.as_path();
     if let Err(refusal) = ctx.check(path) {
         return Outcome::Refused(refusal);
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if EntryKind::of(meta.file_type()) == item.kind => {}
+        Ok(_) => return Outcome::Refused(Refusal::Changed),
+        Err(_) => return Outcome::Refused(Refusal::Missing),
     }
     if plan.dry_run {
         return Outcome::WouldRemove;
@@ -227,6 +286,8 @@ mod tests {
 
     fn item(path: &str, size: u64) -> PlanItem {
         PlanItem {
+            id: 0,
+            kind: EntryKind::File,
             path: PathBuf::from(path),
             size,
             files: 1,
@@ -253,12 +314,62 @@ mod tests {
     }
 
     #[test]
-    fn verbatim_prefix_is_stripped_only_from_drive_paths() {
-        let strip = |p: &str| strip_verbatim(PathBuf::from(p));
-        assert_eq!(strip(r"\\?\C:\a\b"), PathBuf::from(r"C:\a\b"));
-        for kept in [r"\\?\UNC\server\share\a", r"\\?\Volume{1}\a", r"C:\a", "/a"] {
-            assert_eq!(strip(kept), PathBuf::from(kept));
+    fn names_that_need_the_verbatim_prefix() {
+        let needs = |p: &str| changes_without_verbatim(Path::new(p));
+        for path in [
+            r"\\?\C:\a\trailing.",
+            r"C:\a \b",
+            r"C:\a\con",
+            r"C:\Nul.txt",
+            r"C:\x\COM1\y",
+            "/x/lpt9.log",
+        ] {
+            assert!(needs(path), "{path}");
         }
+        for path in [
+            r"\\?\C:\a\b.txt",
+            r"C:\console",
+            r"C:\COM0",
+            r"C:\com10",
+            "/a/.config",
+        ] {
+            assert!(!needs(path), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_is_only_used_on_its_own_volume() {
+        assert!(same_volume(1, 1).is_ok());
+        let error = same_volume(1, 2).unwrap_err().to_string();
+        assert!(error.starts_with("no safe Trash on this volume"), "{error}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_data = tmp.path().join("fake/share");
+        assert!(check_trash_volume(&tmp.path().join("item"), Some(&missing_data)).is_ok());
+    }
+
+    #[test]
+    fn a_changed_kind_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = SafetyContext::new(tmp.path(), None).unwrap();
+        let path = ctx.root().join("was_a_file");
+        std::fs::create_dir(&path).unwrap();
+        let item = PlanItem {
+            id: 7,
+            kind: EntryKind::File,
+            path: path.clone(),
+            size: 1,
+            files: 1,
+        };
+        let plan = Plan::new(vec![item], Method::Permanent, false);
+        let report = execute(&plan, &ctx, &SystemRemover, &mut |_| {});
+        assert_eq!(report.results[0].id, 7);
+        assert_eq!(
+            report.results[0].outcome,
+            Outcome::Refused(Refusal::Changed)
+        );
+        assert!(path.is_dir());
     }
 
     struct Failing;
@@ -280,6 +391,8 @@ mod tests {
             let path = ctx.root().join(name);
             std::fs::write(&path, b"x").unwrap();
             PlanItem {
+                id: 0,
+                kind: EntryKind::File,
                 path,
                 size: 1,
                 files: 1,
@@ -287,7 +400,7 @@ mod tests {
         });
         let plan = Plan::new(items.to_vec(), Method::Trash, false);
         let mut progress = Vec::new();
-        let report = execute(&plan, &ctx, &Failing, &mut |done, _| progress.push(done));
+        let report = execute(&plan, &ctx, &Failing, &mut |done| progress.push(done));
         assert_eq!(progress, [1, 2]);
         assert_eq!(report.failed_count(), 2);
         assert_eq!(report.freed_bytes(), 0);

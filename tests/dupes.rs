@@ -165,3 +165,17 @@ fn spawn_ends_with_done() {
     assert_eq!(done, Some(run(&tree)));
     assert_eq!(last_progress, Some((100_000, 100_000)));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_candidate_replaced_by_a_symlink_is_not_grouped() {
+    let dir = tempdir().unwrap();
+    let a = write(dir.path(), "a", &[1; 5000]);
+    let b = write(dir.path(), "b", &[1; 5000]);
+    let tree = scan(dir.path());
+    let found = candidates(&tree, MIN);
+    assert_eq!(found.len(), 2);
+    fs::remove_file(&b).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    assert!(find(found, &AtomicBool::new(false), &|_, _| {}).is_empty());
+}

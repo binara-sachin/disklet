@@ -26,7 +26,7 @@ tar -xzf disklet-v0.1.0-aarch64-apple-darwin.tar.gz
 sudo mv disklet-v0.1.0-aarch64-apple-darwin/disklet /usr/local/bin/
 ```
 
-**With Cargo** (Rust 1.80 or newer):
+**With Cargo** (Rust 1.88 or newer):
 
 ```bash
 cargo install --git https://github.com/binara-sachin/disklet
@@ -178,7 +178,7 @@ cargo test
 - **Never test removal on real files.** Tests build their fixtures in a temporary folder. `python3 scripts/gen-fixture.py demo <dir>` creates a fake home folder to try the app on: `disklet <dir> --home <dir> --large-file-min 5MB`.
 - Fixtures must not contain files named like credentials (`.ssh`, keychains). Security software may react to them, and the protection rules for those paths are tested on path strings alone.
 - One test moves a file to the real Trash. It runs only when `DISKLET_TEST_REAL_TRASH=1`, which CI sets.
-- `disklet <dir> --render-once 100x30 --keys "4 space x"` prints one frame as text after replaying keys. It runs as a dry run unless `DISKLET_ALLOW_SCRIPTED_REMOVAL=1` is set. It is handy for checking a layout change and is what the end-to-end tests use.
+- `disklet <dir> --render-once 100x30 --keys "4 space x"` prints one frame as text after replaying keys. It runs as a dry run unless `DISKLET_ALLOW_SCRIPTED_REMOVAL=1` is set, which works in debug builds only. It is handy for checking a layout change and is what the end-to-end tests use.
 - A new build-artifact or cache rule goes in `src/classify.rs` with a test. Prefer rules that need a marker file over rules that match a bare name.
 
 ## Licence

@@ -12,7 +12,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Dialog, Key, View};
-use crate::fmt::{human_count, human_rate, human_size, truncate_middle};
+use crate::fmt::{display_path, human_count, human_rate, human_size, items_text, truncate_middle};
 
 const MIN_WIDTH: u16 = 80;
 const MIN_HEIGHT: u16 = 24;
@@ -67,7 +67,7 @@ pub(crate) fn width_of(text: &str) -> u16 {
 /// Pads `text` with spaces to `width` columns.
 pub(crate) fn pad(text: &str, width: usize) -> String {
     let mut out = text.to_string();
-    out.extend(std::iter::repeat(' ').take(width.saturating_sub(text.width())));
+    out.extend(std::iter::repeat_n(' ', width.saturating_sub(text.width())));
     out
 }
 
@@ -97,18 +97,14 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// A path with the home folder shown as `~`.
 pub(crate) fn tilde(app: &App, path: &Path) -> String {
-    let shown = match &app.config.home {
+    match &app.config.home {
         Some(home) => match path.strip_prefix(home) {
             Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-            Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
-            Err(_) => path.display().to_string(),
+            Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, display_path(rest)),
+            Err(_) => display_path(path),
         },
-        None => path.display().to_string(),
-    };
-    shown
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        None => display_path(path),
+    }
 }
 
 /// The buffer as plain text, one line per row with trailing spaces trimmed.
@@ -291,7 +287,7 @@ fn breadcrumb(buf: &mut Buffer, app: &App, layout: Layout) {
         _ if app.view == View::Folders => format!("sorted by {}", app.sort.label()),
         _ => format!(
             "{}  sorted by {}",
-            App::items_text(app.rows.len()),
+            items_text(app.rows.len()),
             app.sort.label()
         ),
     };
@@ -388,7 +384,7 @@ fn status(buf: &mut Buffer, app: &App, layout: Layout) {
     } else {
         let left = format!(
             "Marked {}   {} will be freed",
-            App::items_text(app.marks.len()),
+            items_text(app.marks.len()),
             human_size(app.marked_size())
         );
         let end = put(

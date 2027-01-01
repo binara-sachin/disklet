@@ -2,19 +2,19 @@
 name = "disklet"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 description = "A fast terminal disk-space cleaner"
 license = "MIT"
 repository = "https://github.com/binara-sachin/disklet"
+homepage = "https://github.com/binara-sachin/disklet"
+readme = "README.md"
 keywords = ["disk", "cleanup", "tui", "cli", "storage"]
 categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
-anyhow = "1.0.105"
 blake3 = "1.8.9"
 clap = { version = "4.5.61", features = ["derive"] }
 crossbeam-channel = "0.5.17"
-crossterm = "0.29.0"
 dirs = "7.0.0"
 fs4 = "1.1.1"
 ratatui = "0.29.0"
@@ -22,7 +22,11 @@ rayon = "1.12.0"
 trash = "5.2.3"
 unicode-width = "0.2.0"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
+panic = "abort"
 lto = "thin"
 codegen-units = 1
 strip = true
