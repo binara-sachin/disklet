@@ -7,8 +7,8 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::app::{open_hint, App, Dupes, Key, View};
 use crate::classify::Category;
 use crate::fmt::{
-    age, bar, display_name, files_text, human_count, human_size, truncate_keep_leaf,
-    truncate_keep_parent_start, truncate_middle,
+    age, display_name, files_text, half_bar, human_count, human_size, truncate_keep_end,
+    truncate_keep_leaf, truncate_keep_parent_start, truncate_middle,
 };
 use crate::model::{NodeId, ScanState};
 use crate::safety::Refusal;
@@ -90,21 +90,23 @@ fn borders(buf: &mut Buffer, app: &App, layout: Layout) {
             );
         }
         for y in top + 1..bottom {
-            put(buf, left, y, 1, "│", plain());
-            put(buf, right, y, 1, "│", plain());
+            // The outer sides are the window's border.
+            if i > 0 {
+                put(buf, left, y, 1, "│", plain());
+            }
         }
-        put(buf, left, top, 1, if i == 0 { "┌" } else { "┬" }, plain());
+        put(buf, left, top, 1, if i == 0 { "┠" } else { "┬" }, plain());
         put(
             buf,
             left,
             bottom,
             1,
-            if i == 0 { "└" } else { "┴" },
+            if i == 0 { "┠" } else { "┴" },
             plain(),
         );
         if i == last {
-            put(buf, right, top, 1, "┐", plain());
-            put(buf, right, bottom, 1, "┘", plain());
+            put(buf, right, top, 1, "┨", plain());
+            put(buf, right, bottom, 1, "┨", plain());
         }
     }
 }
@@ -135,74 +137,41 @@ pub(super) fn view_size(app: &App, view: View) -> String {
     }
 }
 
+/// One line for each view: key, name, size. The view you are in is a grey row.
 fn view_list(buf: &mut Buffer, app: &App, rect: Rect) {
-    let put_line = |buf: &mut Buffer, row: u16, text: &str, style: Style| {
-        if row < rect.height {
-            put(buf, rect.x, rect.y + row, rect.width, text, style);
-        }
-    };
-    let rows = [0, 3, 4, 5, 6, 7, 10];
-    for (i, (view, row)) in View::ALL.into_iter().zip(rows).enumerate() {
+    for ((number, view), y) in (1..).zip(View::ALL).zip(rect.top()..rect.bottom()) {
+        let marked = view == View::Marked && !app.marks.is_empty();
         let mut name = view.title().to_string();
-        if view == View::Marked && !app.marks.is_empty() {
+        if marked {
             name = format!("{name}  {}", app.marks.len());
         }
-        let active = view == app.view;
-        let mut number = if active { reversed() } else { plain() };
-        let mut label = if active { bold() } else { plain() };
-        if view == View::Marked && !app.marks.is_empty() {
-            number = number.fg(Color::Yellow);
-            label = fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        let line = format!(" {number} {}{}", pad(&name, 15), view_size(app, view));
+        let style = if view == app.view {
+            reversed().add_modifier(Modifier::DIM)
+        } else if marked {
+            fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            plain()
+        };
+        put(buf, rect.x, y, rect.width, &line, style);
+        if view != app.view && !marked {
+            put(buf, rect.x + 1, y, 1, &number.to_string(), dim());
         }
-        spans(
-            buf,
-            rect.x,
-            rect.y + row,
-            rect.width,
-            &[
-                (&(i + 1).to_string(), number),
-                (" ", plain()),
-                (&pad(&name, 15), label),
-                (&view_size(app, view), label),
-            ],
-        );
     }
-    put_line(buf, 2, "  Reclaimable", dim());
-    put_line(buf, 9, "  To review", dim());
-
     if app.scanning() {
-        put_line(buf, 14, "+ still growing", dim());
-        put_line(buf, 15, "-- waits for the scan", dim());
-    } else if let Some((total, available)) = app.disk.filter(|&(total, _)| total > 0) {
-        let used = total.saturating_sub(available);
-        let cells = usize::from(rect.width.saturating_sub(3));
-        let filled = ((used as f64 / total as f64) * cells as f64).round() as usize;
-        let filled = filled.min(cells);
-        let gauge = format!("  {}{}", "█".repeat(filled), "░".repeat(cells - filled));
-
-        let total_text = human_size(total);
-        let mut used_text = human_size(used);
-        if let (Some((number, unit)), Some((_, total_unit))) =
-            (used_text.split_once(' '), total_text.split_once(' '))
-        {
-            if unit == total_unit {
-                used_text = number.to_string();
-            }
+        let legend = ["   + still growing", "  -- waits for the scan"];
+        for (text, y) in legend.into_iter().zip(rect.y + 8..rect.bottom()) {
+            put(buf, rect.x, y, rect.width, text, dim());
         }
-        put_line(buf, 13, "  Disk", dim());
-        put_line(buf, 14, &gauge, plain());
-        put_line(
-            buf,
-            15,
-            &format!("  {used_text} of {total_text} used"),
-            plain(),
-        );
-        put_line(
-            buf,
-            16,
-            &format!("  {} free", human_size(available)),
-            plain(),
-        );
+    }
+}
+
+/// `412 of 494 GB used`, or with both units when they differ.
+pub(super) fn used_text(used: u64, total: u64) -> String {
+    let (used, total) = (human_size(used), human_size(total));
+    match (used.split_once(' '), total.split_once(' ')) {
+        (Some((number, a)), Some((_, b))) if a == b => format!("{number} of {total} used"),
+        _ => format!("{used} of {total} used"),
     }
 }
 
@@ -260,19 +229,15 @@ fn is_dir(app: &App, id: NodeId) -> bool {
     app.tree.node(id).kind == EntryKind::Dir
 }
 
-/// `labels` cut to `width`. The copies of a duplicate keep the start of their
-/// folder; other rows do so only where two would otherwise look the same.
+/// `labels` cut to `width`. The copies of a duplicate keep the end of their
+/// folder. Rows that would otherwise look the same keep the start of the parent.
 fn cut_labels(labels: &[&str], width: usize, copies: bool) -> Vec<String> {
-    if copies {
-        return labels
-            .iter()
-            .map(|label| truncate_keep_parent_start(label, width))
-            .collect();
-    }
-    let cut: Vec<String> = labels
-        .iter()
-        .map(|label| truncate_keep_leaf(label, width))
-        .collect();
+    let shorten = if copies {
+        truncate_keep_end
+    } else {
+        truncate_keep_leaf
+    };
+    let cut: Vec<String> = labels.iter().map(|label| shorten(label, width)).collect();
     labels
         .iter()
         .zip(&cut)
@@ -355,7 +320,7 @@ fn list(buf: &mut Buffer, app: &App, rect: Rect) {
                 (&name, name_style),
                 (&size, size_style),
                 (growing, size_style),
-                (&bar(fraction, 3), bar_style),
+                (&half_bar(fraction, 3), bar_style),
                 (if openable { "▸" } else { " " }, fg(Color::Cyan)),
             ],
         );

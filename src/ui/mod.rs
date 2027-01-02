@@ -2,6 +2,7 @@
 
 mod columns;
 mod dialog;
+mod disks;
 
 use std::path::Path;
 
@@ -11,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Dialog, Review, View};
+use crate::app::{App, Dialog, Fill, Page, Review, Segment, View};
 use crate::fmt::{display_path, human_count, human_rate, human_size, items_text, truncate_middle};
 
 const MIN_WIDTH: u16 = 80;
@@ -149,16 +150,16 @@ impl Layout {
     fn new(width: u16, height: u16) -> Layout {
         let wide = width >= 100;
         let top = 2;
-        // Below the columns: status, a blank line when wide, footer.
-        let bottom = height - if wide { 4 } else { 3 };
+        // Below the columns: status, footer and the window's border.
+        let bottom = height - 4;
         let body = bottom - top - 1;
         let rect = |x, width| Rect::new(x, top + 1, width, body);
         let (view, list, preview) = if wide {
             let list = 36 + (width - 100) / 2;
             (
-                rect(1, 26),
-                rect(28, list),
-                rect(29 + list, width - 30 - list),
+                rect(1, 27),
+                rect(29, list),
+                rect(30 + list, width - 31 - list),
             )
         } else {
             let list = 41 + (width - 80) / 2;
@@ -177,7 +178,15 @@ impl Layout {
     }
 }
 
-/// Draws one frame.
+/// A side of the window: nine tenths of the terminal, but not below `comfortable`
+/// while the terminal has that much.
+fn window_side(total: u16, comfortable: u16) -> u16 {
+    let side = (total - total / 10).max(comfortable.min(total));
+    // Equal margins on both sides.
+    side + (total - side) % 2
+}
+
+/// Draws one frame: a bordered window in the middle of the terminal.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let buf = frame.buffer_mut();
@@ -201,19 +210,39 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         return;
     }
-    let layout = Layout::new(area.width, area.height);
+    let (width, height) = (window_side(area.width, 100), window_side(area.height, 30));
+    let mut window = Buffer::empty(Rect::new(0, 0, width, height));
+    draw_window(&mut window, app, Layout::new(width, height));
+    let (left, top) = ((area.width - width) / 2, (area.height - height) / 2);
+    for y in 0..height {
+        for x in 0..width {
+            buf[(left + x, top + y)] = window[(x, y)].clone();
+        }
+    }
+}
 
-    header(buf, app, layout);
-    columns::draw(buf, app, layout);
-    status(buf, app, layout);
+fn draw_window(buf: &mut Buffer, app: &mut App, layout: Layout) {
+    let (width, height) = (layout.width, layout.height);
+    window_border(buf, layout);
+    title(buf, app, layout);
+    if app.screen == Page::Disks {
+        disks::draw(buf, app, layout);
+    } else {
+        if layout.wide {
+            breadcrumb(buf, app, layout);
+        } else {
+            switcher(buf, app, layout);
+        }
+        columns::draw(buf, app, layout);
+        status(buf, app, layout);
+    }
 
     if app.dialog.is_some() || app.help {
-        for y in 0..layout.height - 1 {
-            for x in 0..layout.width {
+        for y in 1..height - 2 {
+            for x in 1..width - 1 {
                 buf[(x, y)].modifier.insert(Modifier::DIM);
             }
         }
-        dry_run_badge(buf, app, layout);
     }
     footer(buf, app, layout);
     let mut max_scroll = 0;
@@ -230,10 +259,75 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn dry_run_badge(buf: &mut Buffer, app: &App, layout: Layout) {
-    if app.config.dry_run {
-        put(buf, layout.width - 9, 0, 9, " DRY RUN ", badge());
+/// The heavy border that sets the window apart from the terminal.
+fn window_border(buf: &mut Buffer, layout: Layout) {
+    let (right, bottom) = (layout.width - 1, layout.height - 1);
+    let line = "━".repeat(usize::from(layout.width - 2));
+    for (y, ends) in [(0, ["┏", "┓"]), (bottom, ["┗", "┛"])] {
+        put(buf, 1, y, layout.width - 2, &line, plain());
+        put(buf, 0, y, 1, ends[0], plain());
+        put(buf, right, y, 1, ends[1], plain());
     }
+    for y in 1..bottom {
+        put(buf, 0, y, 1, "┃", plain());
+        put(buf, right, y, 1, "┃", plain());
+    }
+}
+
+/// A rule across the window with a title, joined to its border.
+pub(crate) fn rule(buf: &mut Buffer, layout: Layout, y: u16, title: &str, style: Style) {
+    let line = "─".repeat(usize::from(layout.width - 2));
+    put(buf, 0, y, 1, "┠", plain());
+    put(buf, 1, y, layout.width - 2, &line, plain());
+    put(buf, layout.width - 1, y, 1, "┨", plain());
+    if !title.is_empty() {
+        put(buf, 2, y, layout.width - 4, &format!(" {title} "), style);
+    }
+}
+
+/// Style and glyph of a part of the usage bar.
+fn part_look(part: Fill) -> (&'static str, Style) {
+    const FOLDERS: [Color; 4] = [Color::Blue, Color::Magenta, Color::Cyan, Color::Green];
+    match part {
+        Fill::Folder(rank) => ("█", fg(FOLDERS[rank % FOLDERS.len()])),
+        Fill::Other | Fill::Used => ("█", plain()),
+        Fill::Outside => ("█", dim()),
+        Fill::Free => ("░", plain()),
+    }
+}
+
+/// A disk's usage bar. Each used part ends in a thin gap, so that the parts can be
+/// told apart without colour.
+pub(crate) fn usage_bar(buf: &mut Buffer, x: u16, y: u16, cells: u16, segments: &[Segment]) {
+    let total: u128 = segments.iter().map(|s| u128::from(s.size)).sum();
+    let (mut at, mut sum) = (0u16, 0u128);
+    for segment in segments {
+        sum += u128::from(segment.size);
+        let end = ((sum * u128::from(cells) + total / 2) / total.max(1)) as u16;
+        let (glyph, style) = part_look(segment.part);
+        for cell in at..end {
+            let last = cell + 1 == end && segment.part != Fill::Free;
+            put(buf, x + cell, y, 1, if last { "▉" } else { glyph }, style);
+        }
+        at = end;
+    }
+}
+
+/// `▄ Developer     152 GB`, `width` columns wide.
+pub(crate) fn legend(buf: &mut Buffer, x: u16, y: u16, width: u16, segment: &Segment) {
+    let (glyph, style) = part_look(segment.part);
+    // Half a row high, so that swatches below each other stay apart.
+    let glyph = if glyph == "█" { "▄" } else { glyph };
+    let room = usize::from(width.saturating_sub(11));
+    let label = pad(&truncate_middle(&segment.label, room), room);
+    let size = pad_left(&human_size(segment.size), 8);
+    let pieces = [
+        (glyph, style),
+        (" ", plain()),
+        (&label, plain()),
+        (&size, plain()),
+    ];
+    spans(buf, x, y, width, &pieces);
 }
 
 /// `~` for the home folder, else the root path.
@@ -241,42 +335,61 @@ pub(crate) fn root_name(app: &App) -> String {
     tilde(app, app.tree.root_path())
 }
 
-fn header(buf: &mut Buffer, app: &App, layout: Layout) {
-    let width = layout.width;
+/// The window's title: the pages on the left, the scan on the right.
+fn title(buf: &mut Buffer, app: &App, layout: Layout) {
+    let page = |page, name: &str| {
+        if app.screen == page {
+            (format!("[{name}]"), bold())
+        } else {
+            (format!(" {name} "), plain())
+        }
+    };
+    let (clean, clean_style) = page(Page::CleanUp, "Clean up");
+    let (disks, disks_style) = page(Page::Disks, "Disks");
+    let left = [
+        (" disklet ", bold()),
+        ("━ ", plain()),
+        (&*clean, clean_style),
+        (" ", plain()),
+        (&*disks, disks_style),
+        (" ", plain()),
+    ];
+    let end = spans(buf, 2, 0, layout.width - 4, &left);
+
     let root = app.tree.node(app.tree.root());
     let elapsed = app.elapsed().as_secs_f64();
-    let files = human_count(root.files);
+    let files = format!("{} files  ", human_count(root.files));
     let size = human_size(root.size);
-    let right = if app.rescanning() {
-        format!("rescanning…  {files} files  {size}")
+    let tail = if app.rescanning() {
+        "rescanning…".to_string()
     } else if app.scanning() {
         let rate = human_rate(root.files as f64 / elapsed.max(0.001));
-        format!("scanning  {files} files  {size}  {rate} files/s  {elapsed:.1}s")
+        format!("scanning  {rate} files/s  {elapsed:.1}s")
     } else {
-        format!("{files} files  {size}  scanned in {elapsed:.1}s")
+        format!("scanned {}", app.scanned_ago().unwrap_or_default())
     };
-    let reserved = if app.config.dry_run { 11 } else { 0 };
-    let right_x = width.saturating_sub(width_of(&right) + reserved);
-    let name = truncate_middle(&root_name(app), usize::from(right_x.saturating_sub(11)));
-    spans(
-        buf,
-        1,
-        0,
-        right_x.saturating_sub(1),
-        &[("disklet", bold()), ("  ", plain()), (&name, plain())],
-    );
-    put(buf, right_x, 0, width - right_x, &right, plain());
-    dry_run_badge(buf, app, layout);
-
-    if layout.wide {
-        breadcrumb(buf, app, layout);
-    } else {
-        switcher(buf, app, layout);
+    let badge_width = if app.config.dry_run { 11 } else { 0 };
+    let room = (layout.width - 2).saturating_sub(end + 2 + badge_width);
+    let name = truncate_middle(&root_name(app), 24);
+    let right = [
+        format!(" {name}  {files}{size}  {tail} "),
+        format!(" {files}{size}  {tail} "),
+        format!(" {size}  {tail} "),
+        format!(" {tail} "),
+    ]
+    .into_iter()
+    .find(|text| width_of(text) <= room);
+    if let Some(text) = right {
+        let x = layout.width - 2 - badge_width - width_of(&text);
+        put(buf, x, 0, width_of(&text), &text, plain());
+    }
+    if app.config.dry_run {
+        put(buf, layout.width - 11, 0, 9, " DRY RUN ", badge());
     }
 }
 
 fn breadcrumb(buf: &mut Buffer, app: &App, layout: Layout) {
-    let width = layout.width;
+    let width = layout.width - 2;
     let mut parts = vec![match app.view {
         View::Folders => root_name(app),
         view => view.title().to_string(),
@@ -301,12 +414,12 @@ fn breadcrumb(buf: &mut Buffer, app: &App, layout: Layout) {
         ),
     };
     let right_x = width.saturating_sub(width_of(&right));
-    let room = usize::from(right_x.saturating_sub(3));
+    let room = usize::from(right_x.saturating_sub(4));
     put(
         buf,
+        2,
         1,
-        1,
-        width - 1,
+        width - 2,
         &truncate_middle(&crumbs, room),
         plain(),
     );
@@ -315,7 +428,7 @@ fn breadcrumb(buf: &mut Buffer, app: &App, layout: Layout) {
 
 /// The one-line view list of the narrow layout.
 fn switcher(buf: &mut Buffer, app: &App, layout: Layout) {
-    let mut x = 1;
+    let mut x = 2;
     for (i, view) in View::ALL.into_iter().enumerate() {
         let number = i + 1;
         let count = app.marks.len();
@@ -327,7 +440,14 @@ fn switcher(buf: &mut Buffer, app: &App, layout: Layout) {
             if !size.is_empty() && size != "--" && size != "none" {
                 name = format!("{name} {size}");
             }
-            x = put(buf, x, 1, layout.width - x, &format!("[{name}]"), bold());
+            x = put(
+                buf,
+                x,
+                1,
+                layout.width - 2 - x,
+                &format!("[{name}]"),
+                bold(),
+            );
         } else {
             let mut name = format!("{number} {}", view.short());
             if marked {
@@ -338,10 +458,17 @@ fn switcher(buf: &mut Buffer, app: &App, layout: Layout) {
             } else {
                 plain()
             };
-            x = put(buf, x, 1, layout.width.saturating_sub(x), &name, style);
+            x = put(
+                buf,
+                x,
+                1,
+                (layout.width - 2).saturating_sub(x),
+                &name,
+                style,
+            );
         }
         x += 2;
-        if x >= layout.width {
+        if x >= layout.width - 2 {
             break;
         }
     }
@@ -349,12 +476,12 @@ fn switcher(buf: &mut Buffer, app: &App, layout: Layout) {
 
 fn status(buf: &mut Buffer, app: &App, layout: Layout) {
     let y = layout.bottom + 1;
-    let room = layout.width - 2;
+    let room = layout.width - 4;
     let warning = fg(Color::Yellow).add_modifier(Modifier::BOLD);
 
     if app.filtering && app.message.is_none() {
         let text = format!("filter: {}_", app.filter);
-        put(buf, 1, y, room, &text, plain());
+        put(buf, 2, y, room, &text, plain());
         return;
     }
     // A kept filter follows whatever else the line says.
@@ -404,20 +531,20 @@ fn status(buf: &mut Buffer, app: &App, layout: Layout) {
         (text, warning)
     };
     let text = truncate_middle(&text, usize::from(left_room));
-    let end = put(buf, 1, y, left_room, &text, style);
+    let end = put(buf, 2, y, left_room, &text, style);
     let end = put(
         buf,
         end,
         y,
-        (room + 1).saturating_sub(end),
+        (room + 2).saturating_sub(end),
         &suffix,
         plain(),
     );
     if marked {
         let right = "x review & delete   u unmark all";
-        let x = layout.width.saturating_sub(width_of(right) + 1);
+        let x = layout.width.saturating_sub(width_of(right) + 2);
         if x > end + 1 {
-            put(buf, x, y, layout.width - x, right, plain());
+            put(buf, x, y, layout.width - 2 - x, right, plain());
         }
     }
 }
@@ -449,14 +576,10 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
         Some(Dialog::Result(_)) => &[("any key", "close")],
         None if app.help => &[("?", "close help"), ("esc", "close help"), ("q", "quit")],
         None if app.filtering => &[("enter", "keep filter"), ("esc", "clear filter")],
-        None if layout.wide => &[
-            ("↑↓/jk", "move"),
-            ("←→/hl", "out/in"),
-            ("1-7", "view"),
-            ("space", "mark"),
-            ("x", "review & delete"),
-            ("/", "filter"),
-            ("s", "sort"),
+        None if app.screen == Page::Disks => &[
+            ("↑↓", "move"),
+            ("r", "read again"),
+            ("d", "back to clean up"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -468,37 +591,38 @@ fn footer(buf: &mut Buffer, app: &App, layout: Layout) {
             ("x", "review"),
             ("/", "filter"),
             ("s", "sort"),
+            ("r", "rescan"),
+            ("d", "disks"),
             ("?", "help"),
             ("q", "quit"),
         ],
     };
-    let total: u16 = keys
-        .iter()
-        .map(|(key, what)| width_of(key) + width_of(what) + 3)
-        .sum();
-    // The narrow line is a few columns too long for the smallest screens.
-    let crowded = total > layout.width + 1;
+    let gap = if app.help || matches!(app.dialog, Some(Dialog::Confirm(_))) {
+        3
+    } else {
+        2
+    };
+    let room = layout.width - 4;
+    let length = |keys: &[(&str, &str)]| {
+        let text: u16 = keys
+            .iter()
+            .map(|(k, w)| width_of(k) + width_of(w) + 1)
+            .sum();
+        text + gap * (keys.len() as u16).saturating_sub(1)
+    };
+    // What the screen or the help also shows goes first when the line is too long.
+    let mut keys = keys.to_vec();
+    for spare in ["1-7", "s", "/"] {
+        if length(&keys) > room {
+            keys.retain(|&(key, _)| key != spare);
+        }
+    }
 
-    let y = layout.height - 1;
-    let mut x = 1;
-    for &(key, what) in keys {
-        if crowded && key == "s" {
-            continue;
-        }
-        x = spans(
-            buf,
-            x,
-            y,
-            layout.width.saturating_sub(x),
-            &[(key, bold()), (" ", plain()), (what, plain())],
-        );
-        x += if app.help || matches!(app.dialog, Some(Dialog::Confirm(_))) {
-            3
-        } else {
-            2
-        };
-        if x >= layout.width {
-            break;
-        }
+    let y = layout.height - 2;
+    let mut x = 2;
+    for (key, what) in keys {
+        let left = (layout.width - 2).saturating_sub(x);
+        let pieces = [(key, bold()), (" ", plain()), (what, plain())];
+        x = spans(buf, x, y, left, &pieces) + gap;
     }
 }

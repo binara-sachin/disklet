@@ -86,11 +86,12 @@ fn boxed(buf: &mut Buffer, rect: Rect, title: &str, lines: &[Line], double: bool
 
 /// A box of the standard width, centred.
 fn centred(layout: Layout, width: u16, rows: usize) -> Rect {
-    let width = width.min(layout.width);
-    let height = (rows as u16 + 2).min(layout.height - 2);
+    // Inside the window's border, and above the footer.
+    let width = width.min(layout.width - 4);
+    let height = (rows as u16 + 2).min(layout.height - 3);
     Rect::new(
         (layout.width - width) / 2,
-        (layout.height - height) / 2,
+        1 + (layout.height - 3 - height) / 2,
         width,
         height,
     )
@@ -124,7 +125,7 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     };
     let red = fg(Color::Red);
     let warning = fg(Color::Yellow).patch(bold());
-    let inner = usize::from(WIDTH.min(layout.width).saturating_sub(2));
+    let inner = usize::from(WIDTH.min(layout.width - 4).saturating_sub(2));
     // The file counts and the total share one column, as wide as they need.
     let files_width = plan
         .items
@@ -162,7 +163,12 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
         (false, true) => "freed immediately",
     };
     tail.push(line(
-        format!("  {}{}{}", "─".repeat(8), " ".repeat(51), "─".repeat(13)),
+        format!(
+            "  {}{}{}",
+            "─".repeat(8),
+            " ".repeat(inner.saturating_sub(25)),
+            "─".repeat(13)
+        ),
         plain(),
     ));
     tail.push(line(
@@ -272,7 +278,7 @@ pub(super) fn confirm(buf: &mut Buffer, app: &App, layout: Layout, review: &Revi
     // Borders take two rows and the box keeps one row clear above and below.
     let keys_height = if permanent { 4 } else { 2 };
     let room = usize::from(layout.height)
-        .saturating_sub(4 + lines.len() + tail.len() + keys_height)
+        .saturating_sub(5 + lines.len() + tail.len() + keys_height)
         .max(3);
     let total = plan.items.len();
     // At the end of the list, one of the rows says what is above.
@@ -394,12 +400,12 @@ pub(super) fn removing(buf: &mut Buffer, app: &App, layout: Layout, state: &Remo
         (false, Method::Trash) => format!("Moving {items} to the Trash"),
         (false, Method::Permanent) => format!("Deleting {items} permanently"),
     };
-    let inner = usize::from(WIDTH.min(layout.width).saturating_sub(2));
+    let inner = usize::from(WIDTH.min(layout.width - 4).saturating_sub(2));
     // The mark and size take 16 columns, the percentage and margin 5.
     let path_width = inner.saturating_sub(21);
 
     // Borders, the clear rows around the box and five other lines take the rest.
-    let room = usize::from(layout.height).saturating_sub(4 + 5).max(3);
+    let room = usize::from(layout.height).saturating_sub(5 + 5).max(3);
     let finished = state.outcomes.len();
     let current = finished.min(total.saturating_sub(1));
     let start = if total <= room {
@@ -608,7 +614,8 @@ const RIGHT: &[Entry] = &[
     ("/", "Filter by name or folder"),
     ("s", "Sort by size, name or age"),
     ("o", "Reveal in file manager"),
-    ("r", "Rescan this folder"),
+    ("r  R", "Rescan everything / this folder"),
+    ("d", "Disks page, and back"),
     ("", ""),
     ("", "On screen"),
     ("[x]", "Marked"),
@@ -633,7 +640,7 @@ pub(super) fn help(buf: &mut Buffer, layout: Layout) {
         [
             (LEFT, 3, key_left, right_at),
             // A column stays clear of the border.
-            (RIGHT, right_at + 1, key_right, layout.width - 2),
+            (RIGHT, right_at + 1, key_right, layout.width - 3),
         ]
         .map(|(entries, x, key_width, end)| {
             let what_width = usize::from(end.saturating_sub(x)).saturating_sub(key_width);
@@ -656,21 +663,30 @@ pub(super) fn help(buf: &mut Buffer, layout: Layout) {
     // Down to the footer, over the status line. A short screen also gives up the
     // line above the columns, so that the sections stay apart.
     let full = usize::from(LEFT.len().max(RIGHT.len()) as u16);
-    let short = usize::from(layout.height.saturating_sub(layout.top + 3)) < full;
+    let short = usize::from(layout.height.saturating_sub(layout.top + 4)) < full;
     let top = layout.top - u16::from(short);
-    let rect = Rect::new(0, top, layout.width, layout.height - 1 - top);
+    let rect = Rect::new(0, top, layout.width, layout.height - 2 - top);
     let inner = usize::from(rect.height.saturating_sub(2));
     let columns = lay_out(inner);
     // A blank first line when there is room for it.
     let first = u16::from(columns.iter().all(|(rows, ..)| rows.len() < inner));
     boxed(buf, rect, "Help", &[], false, plain());
+    // The box shares its sides with the window.
+    let bottom = rect.y + rect.height - 1;
+    for x in [0, layout.width - 1] {
+        for y in rect.y..=bottom {
+            let joint = if x == 0 { "┠" } else { "┨" };
+            let side = y != rect.y && y != bottom;
+            put(buf, x, y, 1, if side { "┃" } else { joint }, plain());
+        }
+    }
     for (rows, x, key_width) in columns {
         for (i, (key, what)) in rows.iter().enumerate() {
             let y = rect.y + 1 + first + i as u16;
             if y >= rect.y + rect.height - 1 {
                 break;
             }
-            let room = layout.width.saturating_sub(x + 1);
+            let room = layout.width.saturating_sub(x + 2);
             if key.is_empty() {
                 put(buf, x, y, room, what, bold());
             } else if *key == "DRY RUN" {
