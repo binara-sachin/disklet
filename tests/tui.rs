@@ -1261,3 +1261,87 @@ fn a_folder_marked_during_a_rescan_replaces_the_mark_inside_it() {
     settle(&mut app);
     assert_has(&status(&mut app), "Marked 1 item ");
 }
+
+#[test]
+fn the_disks_page_opens_and_closes() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "media");
+    key(&mut app, ' ');
+    let place = crumbs(&mut app);
+    for close in [KeyCode::Char('d'), KeyCode::Esc] {
+        key(&mut app, 'd');
+        let text = screen(&mut app);
+        assert_has(&text, "[Disks]");
+        assert_has(&text, " used ");
+        assert_has(&text, "─ All disks ─");
+        assert_has(&text, "read just now");
+        // Keys of the other page do nothing here.
+        key(&mut app, ' ');
+        key(&mut app, 'x');
+        assert_eq!(screen(&mut app), text);
+        press(&mut app, close);
+        let text = screen(&mut app);
+        assert_has(&text, "[Clean up]");
+        assert!(!text.contains("All disks"), "{text}");
+        assert_eq!(crumbs(&mut app), place);
+        assert_has(&status(&mut app), "Marked 1 item ");
+    }
+}
+
+#[test]
+fn the_disks_page_can_be_read_again_and_has_help() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    key(&mut app, 'd');
+    key(&mut app, 'r');
+    // What is known stays on screen in the meantime.
+    assert!(app.is_busy());
+    assert_has(&screen(&mut app), " used ");
+    settle(&mut app);
+    assert_has(&screen(&mut app), " used ");
+    key(&mut app, '?');
+    assert_has(&screen(&mut app), "─ Help ─");
+    press(&mut app, KeyCode::Esc);
+    assert_has(&screen(&mut app), "[Disks]");
+    key(&mut app, 'q');
+    assert!(app.should_quit());
+}
+
+#[test]
+fn the_window_takes_nine_tenths_of_a_large_terminal() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    for (terminal, window) in [
+        ((80, 24), (80, 24)),
+        ((100, 30), (100, 30)),
+        ((105, 32), (101, 30)),
+        ((120, 34), (108, 32)),
+        ((400, 120), (360, 108)),
+    ] {
+        for page in ["clean up", "disks"] {
+            let text = screen_at(&mut app, terminal.0, terminal.1);
+            let lines: Vec<&str> = text.lines().collect();
+            let first = lines.iter().position(|l| l.contains('┏')).unwrap();
+            let last = lines.iter().position(|l| l.contains('┗')).unwrap();
+            let blank = |lines: &[&str]| lines.iter().all(|l| l.is_empty());
+            let size = format!("{page} at {terminal:?}:\n{text}");
+            assert_eq!(last - first + 1, window.1, "{size}");
+            // The same margin above and below, and on the left and right.
+            assert_eq!(first, lines.len() - 1 - last, "{size}");
+            assert!(
+                blank(&lines[..first]) && blank(&lines[last + 1..]),
+                "{size}"
+            );
+            let margin = (usize::from(terminal.0) - window.0) / 2;
+            for line in &lines[first..=last] {
+                let cells: Vec<char> = line.chars().collect();
+                assert_eq!(cells.len(), margin + window.0, "{size}");
+                assert!(cells[..margin].iter().all(|&c| c == ' '), "{size}");
+                assert!("┏┃┠┗".contains(cells[margin]), "{size}");
+                assert!("┓┃┨┛".contains(cells[cells.len() - 1]), "{size}");
+            }
+            key(&mut app, 'd');
+        }
+    }
+}

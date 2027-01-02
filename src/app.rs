@@ -1713,3 +1713,54 @@ impl Drop for App {
         self.cancel_dupes.store(true, Atomic::Relaxed);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::delete::SystemRemover;
+
+    /// An app on `root` that has not handled any scan result yet.
+    pub(crate) fn app(root: &Path) -> App {
+        let root = root.canonicalize().unwrap();
+        App::new(AppConfig {
+            home: Some(root.clone()),
+            root,
+            classify: ClassifyConfig::default(),
+            scan: ScanOptions::default(),
+            dry_run: true,
+            allow_shared_folders: false,
+            remover: Arc::new(SystemRemover),
+        })
+        .unwrap()
+    }
+
+    /// Waits for the scan and the disks.
+    pub(crate) fn settle(app: &mut App) {
+        let start = Instant::now();
+        while app.is_busy() {
+            assert!(start.elapsed() < Duration::from_secs(30), "stayed busy");
+            app.pump(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.pump(Duration::from_millis(20));
+    }
+
+    #[test]
+    fn ages_on_screen_are_redrawn_when_a_minute_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        settle(&mut app);
+        assert!(!app.pump(Duration::ZERO), "nothing changed");
+
+        let earlier = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        app.scanned_at = earlier(61);
+        assert!(app.pump(Duration::ZERO));
+        assert_eq!(app.scanned_ago().as_deref(), Some("1 min ago"));
+        assert!(!app.pump(Duration::ZERO), "redrawn once a minute only");
+
+        app.disks_read = earlier(125);
+        assert!(app.pump(Duration::ZERO));
+        assert_eq!(app.disks_ago().as_deref(), Some("2 min ago"));
+        assert!(!app.pump(Duration::ZERO));
+    }
+}
