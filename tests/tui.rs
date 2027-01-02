@@ -1071,8 +1071,9 @@ fn pump_until(app: &mut App, part: &str) -> String {
     }
 }
 
-/// The line of the checklist that names `path`.
+/// The line of the checklist that names `path`, which is written with `/` on every system.
 fn row<'a>(text: &'a str, path: &str) -> &'a str {
+    let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
     let wanted = format!("{path} ");
     text.lines()
         .find(|line| line.contains(&wanted))
