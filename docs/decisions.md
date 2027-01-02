@@ -78,7 +78,8 @@ The mockups fold small rows into a "47 more" line and group dotfiles as "14 hidd
 
 ## Copies in a duplicate group are labelled by folder
 
-The group row already shows the file name, so each copy shows the folder it is in. Showing the name again made copies impossible to tell apart.
+The group row already shows the file name, so each copy shows the folder it is in. Showing the name
+again made copies impossible to tell apart. It is added only when two copies share a folder.
 
 ## Ctrl-C quits even while items are being removed
 
@@ -136,7 +137,9 @@ Release binaries always run `--render-once` as a dry run, whatever the environme
 
 ## A rescan drops marks on duplicates
 
-A rescan invalidates the duplicate groups, and the checks that stop the last copy being removed depend on them. Marked copies are unmarked and the user is told.
+A rescan invalidates the duplicate groups, and the checks that stop the last copy being removed depend
+on them. Marked copies are unmarked and the user is told. A full rescan puts the other marks back when
+it finishes; see "`r` rescans everything, `R` one folder" below.
 
 ## Release builds abort on panic
 
@@ -149,3 +152,40 @@ A reviewer suggested 110 because names are tighter at 100 than at 99. The chosen
 ## Not done: pinning actions by commit, build provenance, a faster allocator for musl builds
 
 Left for later; none affects what the program does to files.
+
+## Interface improvements after v0.1.1
+
+The owner approved these on the design canvas. The screens are in
+[design/columns.md](design/columns.md).
+
+## Two pages: Clean up and Disks
+
+Disk usage moved out of the View column to a page of its own, which has room for what fills the disk and
+for the other disks. It is shown nowhere else.
+
+## The window takes 90% of the terminal
+
+A heavy border and a margin set Disklet apart from the shell around it. The window never goes below
+100 x 30 while the terminal has that much, because the three columns need the room; a smaller terminal
+is filled.
+
+## The View column is a plain list
+
+Number, name and size, and a grey row for the current view. The owner turned down versions with bars,
+counts, hints and extra spacing.
+
+## `r` rescans everything, `R` one folder
+
+`r` used to read only the folder under the cursor. It now reads the whole tree again and puts the marks back when it finishes, except on
+duplicates and on items that are gone. `R` does what `r` did, and drops the marks inside the folder.
+
+## Disks are read on threads of their own
+
+Asking a disk for its space can hang for minutes when it is a network share that is gone. Listing what is
+mounted cannot, so the list comes from the system's mount table and each disk is then asked on its own
+thread. The list waits 2 seconds. A disk that has not answered is listed without sizes, and is not asked
+again until it does answer, so that a dead share cannot collect threads.
+
+Used space is everything in use on the disk. On macOS that is more than `df` shows for `/`, because `df`
+counts each APFS volume alone; size and free space are the same. Hidden system volumes, kernel and memory
+filesystems, and read-only images such as snaps are left out, unless the scan is on one of them.
