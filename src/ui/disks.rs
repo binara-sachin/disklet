@@ -144,3 +144,183 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
         right(buf, bottom + 1, &format!("read {ago}"), dim());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode;
+    use ratatui::style::Modifier;
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::app::tests::{app, settle};
+    use crate::disks::Disk;
+
+    const GB: u64 = 1_000_000_000;
+
+    fn disk(name: &str, used: u64, total: u64) -> Disk {
+        Disk {
+            name: name.into(),
+            device: format!("/dev/{name}"),
+            mount: format!("/mnt/{name}").into(),
+            space: Some(Space {
+                total,
+                used,
+                available: total - used,
+            }),
+            scanned: false,
+        }
+    }
+
+    /// The disks of the approved design, and a share that does not answer.
+    fn disks() -> Vec<Disk> {
+        let mut main = disk("Main", 412 * GB, 494 * GB);
+        main.scanned = true;
+        let mut silent = disk("Silent", 0, 0);
+        silent.space = None;
+        vec![
+            main,
+            disk("Backup", 731 * GB, 1000 * GB),
+            disk("Media", 3700 * GB, 4000 * GB),
+            silent,
+        ]
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(code.into());
+    }
+
+    fn buffer(app: &mut App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        crate::ui::buffer_to_text(&buffer(app, width, height))
+    }
+
+    /// The Disks page of a finished scan, with made-up disks.
+    fn page() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("films")).unwrap();
+        std::fs::write(dir.path().join("films/a"), vec![1u8; 50_000]).unwrap();
+        let mut app = app(dir.path());
+        settle(&mut app);
+        app.disks = disks();
+        press(&mut app, KeyCode::Char('d'));
+        (dir, app)
+    }
+
+    /// The name on the selected row of the table.
+    fn selected(app: &mut App) -> String {
+        let buf = buffer(app, 80, 24);
+        let row = (11..20)
+            .find(|&y| buf[(2, y)].modifier.contains(Modifier::REVERSED))
+            .expect("a selected row");
+        (2..19).map(|x| buf[(x, row)].symbol()).collect::<String>()
+    }
+
+    #[track_caller]
+    fn assert_has(text: &str, part: &str) {
+        assert!(text.contains(part), "missing {part:?} in:\n{text}");
+    }
+
+    #[test]
+    fn the_scanned_disk_shows_what_fills_it() {
+        let (_dir, mut app) = page();
+        for (width, height) in [(80, 24), (100, 30), (120, 34)] {
+            let text = screen(&mut app, width, height);
+            assert_has(&text, "[Disks]");
+            assert_has(&text, "412 of 494 GB used");
+            assert_has(&text, "▄ films");
+            assert_has(&text, "▄ Outside ~");
+            assert_has(&text, "░ Free");
+            assert_has(&text, "Main");
+            assert_has(&text, "82.0 GB");
+            assert_has(&text, "83%");
+            assert_has(&text, "/mnt/Media");
+            assert!(!text.contains("Not scanned"), "{text}");
+            // The filesystem is left out where the folders need the room.
+            assert_eq!(text.contains("/dev/Main"), width == 120, "{text}");
+        }
+        let text = screen(&mut app, 80, 24);
+        assert!(text.lines().all(|l| l.chars().count() == 80), "{text}");
+    }
+
+    #[test]
+    fn arrows_choose_a_disk_and_stop_at_the_ends() {
+        let (_dir, mut app) = page();
+        press(&mut app, KeyCode::Up);
+        assert_eq!(selected(&mut app).trim(), "Main");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(selected(&mut app).trim(), "Backup");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selected(&mut app).trim(), "Media");
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(selected(&mut app).trim(), "Silent");
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(selected(&mut app).trim(), "Media");
+    }
+
+    #[test]
+    fn a_disk_that_was_not_scanned_says_how_to_scan_it() {
+        let (_dir, mut app) = page();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        for (width, height) in [(80, 24), (120, 34)] {
+            let text = screen(&mut app, width, height);
+            assert_has(&text, "3.7 of 4.0 TB used");
+            assert_has(&text, "▄ Used");
+            assert_has(
+                &text,
+                "Not scanned. To see what fills it, run: disklet /mnt/Media",
+            );
+            assert!(!text.contains("films"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_is_still_listed() {
+        let (_dir, mut app) = page();
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        let text = screen(&mut app, 120, 34);
+        assert_has(&text, "This disk did not answer. Press r to ask it again.");
+        let row = text.lines().find(|l| l.contains("/mnt/Silent")).unwrap();
+        assert_eq!(row.matches("--").count(), 4, "{row}");
+    }
+
+    #[test]
+    fn the_folders_wait_for_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing is pumped, so the scan stays unfinished.
+        let mut app = app(dir.path());
+        press(&mut app, KeyCode::Char('d'));
+        assert_has(&screen(&mut app, 80, 24), "Reading the disks…");
+        app.disks = disks();
+        let text = screen(&mut app, 80, 24);
+        assert_has(&text, "The folders appear here when the scan finishes.");
+        assert_has(&text, "▄ Used");
+        assert_has(&text, "scanning");
+        assert!(!text.contains("Outside"), "{text}");
+        press(&mut app, KeyCode::Down);
+        assert_has(&screen(&mut app, 80, 24), "Not scanned.");
+    }
+
+    #[test]
+    fn a_long_list_follows_the_cursor() {
+        let (_dir, mut app) = page();
+        app.disks
+            .extend((0..12).map(|i| disk(&format!("Extra{i}"), GB, 2 * GB)));
+        assert_has(&screen(&mut app, 80, 24), "All disks, 1 to 8 of 16");
+        for _ in 0..15 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_has(&screen(&mut app, 80, 24), "All disks, 9 to 16 of 16");
+        assert_eq!(selected(&mut app).trim(), "Extra11");
+    }
+}
