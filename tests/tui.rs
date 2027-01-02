@@ -186,7 +186,7 @@ fn overview_lists_views_and_sorted_children() {
     assert_has(&text, "none");
     let at = |name: &str| text.find(&format!("[ ] {name} ")).expect(name);
     assert!(at("media") < at("project"), "{text}");
-    assert_has(&text, "space mark  x review & delete");
+    assert_has(&text, "space mark  x review  / filter");
     assert_has(&text, "? help  q quit");
 }
 
@@ -499,10 +499,10 @@ fn help_opens_and_closes() {
     for close in [KeyCode::Char('?'), KeyCode::Esc] {
         key(&mut app, '?');
         let text = screen(&mut app);
-        assert_has(&text, "┌─ Help ");
-        assert_has(&text, "Rescan this folder");
+        assert_has(&text, "┠─ Help ");
+        assert_has(&text, "Rescan everything / this folder");
         press(&mut app, close);
-        assert!(!screen(&mut app).contains("┌─ Help "));
+        assert!(!screen(&mut app).contains("┠─ Help "));
     }
     assert!(!app.should_quit());
     key(&mut app, '?');
@@ -710,7 +710,7 @@ fn rescanning_reads_the_folder_again_and_drops_marks_inside() {
     select(&mut app, "project");
     let before = app.tree().node(app.tree().root()).size;
     f.file("project/added.bin", 500_000, 8);
-    key(&mut app, 'r');
+    key(&mut app, 'R');
     assert_has(
         &status(&mut app),
         "Rescanning project; 1 marked item inside it was unmarked",
@@ -721,13 +721,13 @@ fn rescanning_reads_the_folder_again_and_drops_marks_inside() {
     assert!(total > before);
     let header = screen(&mut app).lines().next().unwrap().to_string();
     assert_has(&header, &human_size(total));
-    assert_has(&header, "scanned in");
+    assert_has(&header, "scanned just now");
     key(&mut app, 'x');
     assert_has(&status(&mut app), "Nothing marked.");
 
     select(&mut app, "media");
     press(&mut app, KeyCode::Right);
-    key(&mut app, 'r');
+    key(&mut app, 'R');
     assert_has(&status(&mut app), "Only folders can be rescanned");
 }
 
@@ -847,7 +847,7 @@ fn copies_with_different_names_show_them() {
     assert_has(&screen(&mut app), "two.bin  ×3");
     press(&mut app, KeyCode::Right);
     let text = screen(&mut app);
-    for label in ["a/one.bin", "b/two.bin", "c/two.bin"] {
+    for label in ["a", "b", "c"] {
         assert_has(&text, &format!("[ ] {label}"));
     }
 }
@@ -976,7 +976,7 @@ fn rescanning_unmarks_duplicates_that_must_be_compared_again() {
     assert_has(&status(&mut app), "All copies of copy.bin are marked");
     key(&mut app, '1');
     select(&mut app, "c");
-    key(&mut app, 'r');
+    key(&mut app, 'R');
     assert_has(
         &status(&mut app),
         "Rescanning c; 2 marked duplicates were unmarked because duplicates must be",
@@ -1186,4 +1186,78 @@ fn a_large_folder_is_deleted_in_parts() {
     assert_eq!(calls.pop(), Some(f.home.join("big")));
     calls.sort();
     assert_eq!(calls, [f.home.join("big/a"), f.home.join("big/b")]);
+}
+
+#[test]
+fn rescanning_everything_keeps_marks() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "project");
+    key(&mut app, ' ');
+    key(&mut app, 'r');
+    assert_has(
+        &status(&mut app),
+        "Rescanning everything… 1 item will be marked again after it",
+    );
+    settle(&mut app);
+    assert_has(&status(&mut app), "Marked 1 item ");
+}
+
+#[test]
+fn rescanning_everything_reports_marks_that_are_gone() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "project");
+    key(&mut app, ' ');
+    std::fs::remove_dir_all(f.home.join("project")).unwrap();
+    key(&mut app, 'r');
+    settle(&mut app);
+    assert_has(
+        &status(&mut app),
+        "Rescanned. 1 item no longer there or can't be marked",
+    );
+}
+
+#[test]
+fn rescanning_everything_says_that_duplicates_were_unmarked() {
+    let f = Fixture::new();
+    for path in ["a/copy.bin", "b/copy.bin"] {
+        f.file(path, 20_000, 7);
+    }
+    let mut app = opened_group(&f);
+    key(&mut app, ' ');
+    key(&mut app, '1');
+    key(&mut app, 'r');
+    settle(&mut app);
+    assert_has(
+        &status(&mut app),
+        "Rescanned. 1 item unmarked, as duplicates must be compared again",
+    );
+    key(&mut app, 'x');
+    assert_has(&status(&mut app), "Nothing marked.");
+}
+
+#[test]
+fn a_folder_marked_during_a_rescan_replaces_the_mark_inside_it() {
+    let f = Fixture::standard();
+    let mut app = f.scanned();
+    select(&mut app, "project");
+    press(&mut app, KeyCode::Right);
+    select(&mut app, "node_modules");
+    key(&mut app, ' ');
+    press(&mut app, KeyCode::Left);
+    key(&mut app, 'r');
+    // One scan event at a time, so that the folder can be marked before the end.
+    for _ in 0..2000 {
+        app.pump(Duration::ZERO);
+        if screen(&mut app).contains("[ ] project") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.is_busy());
+    select(&mut app, "project");
+    key(&mut app, ' ');
+    settle(&mut app);
+    assert_has(&status(&mut app), "Marked 1 item ");
 }

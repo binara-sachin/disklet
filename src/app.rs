@@ -82,7 +82,7 @@ impl View {
             View::Large => "Large",
             View::Caches => "Caches",
             View::Builds => "Build",
-            View::OldDownloads => "Old dl",
+            View::OldDownloads => "Old",
             View::Duplicates => "Dupes",
             View::Marked => "Marked",
         }
@@ -238,6 +238,14 @@ fn has_failed(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Refused(_) | Outcome::Failed(_))
 }
 
+/// What a full rescan took off the mark list.
+struct Restore {
+    /// Items to mark again.
+    paths: Vec<PathBuf>,
+    /// Marks on duplicates, which are not put back.
+    copies: usize,
+}
+
 /// The review shown before removal.
 pub(crate) struct Review {
     pub permanent: bool,
@@ -263,6 +271,60 @@ impl Review {
         self.scroll = next.min(self.max_scroll);
     }
 }
+
+/// The two pages of the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Page {
+    CleanUp,
+    Disks,
+}
+
+/// A mounted disk, as `df` lists it.
+#[derive(Clone, Debug)]
+pub struct Disk {
+    /// Name shown to the user.
+    pub name: String,
+    /// Device or share it is mounted from.
+    pub device: String,
+    /// Folder it is mounted on.
+    pub mount: PathBuf,
+    /// Size in bytes.
+    pub total: u64,
+    /// Bytes the user can still write.
+    pub available: u64,
+    /// The scanned folder is on this disk.
+    pub scanned: bool,
+}
+
+impl Disk {
+    /// Bytes in use.
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
+}
+
+/// What a part of a disk's usage bar stands for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fill {
+    /// One of the largest folders of the scanned root, by rank.
+    Folder(usize),
+    /// Everything else below the scanned root.
+    Other,
+    /// Used space the scan did not cover.
+    Outside,
+    /// Used space of a disk that was not scanned.
+    Used,
+    Free,
+}
+
+pub(crate) struct Segment {
+    pub part: Fill,
+    pub label: String,
+    pub size: u64,
+}
+
+/// Folders named in the usage bar.
+const NAMED_FOLDERS: usize = 4;
 
 pub(crate) enum Dialog {
     Confirm(Review),
@@ -308,8 +370,15 @@ pub struct App {
     pub(crate) dialog: Option<Dialog>,
     pub(crate) help: bool,
     pub(crate) message: Option<String>,
-    /// Total and available bytes of the scanned disk.
-    pub(crate) disk: Option<(u64, u64)>,
+    pub(crate) screen: Page,
+    /// Mounted disks, the scanned one first.
+    pub(crate) disks: Vec<Disk>,
+    pub(crate) disk_cursor: usize,
+    disks_read: Instant,
+    /// When the last walk of the whole tree finished.
+    scanned_at: Option<Instant>,
+    /// What to do once a full rescan finishes.
+    restore: Option<Restore>,
     dirty: bool,
     rebuilt: Instant,
     quit: bool,
@@ -319,11 +388,34 @@ pub struct App {
     rescans: Vec<NodeId>,
 }
 
-fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    Some((
-        fs4::total_space(path).ok()?,
-        fs4::available_space(path).ok()?,
-    ))
+/// The mounted disks. TODO: list the others (`getmntinfo`, `/proc/self/mountinfo`).
+fn list_disks(root: &Path) -> Vec<Disk> {
+    let space = |path: &Path| {
+        Some((
+            fs4::total_space(path).ok()?,
+            fs4::available_space(path).ok()?,
+        ))
+    };
+    space(root)
+        .map(|(total, available)| Disk {
+            name: "Disk".into(),
+            device: String::new(),
+            mount: PathBuf::from("/"),
+            total,
+            available,
+            scanned: true,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// A time since `then`, as in `just now` or `12 min ago`.
+fn ago(then: Instant) -> String {
+    match then.elapsed().as_secs() / 60 {
+        0 => "just now".to_string(),
+        minutes @ 1..60 => format!("{minutes} min ago"),
+        minutes => format!("{} h ago", minutes / 60),
+    }
 }
 
 /// Shows `path` in the system file manager; failures are ignored.
@@ -361,7 +453,7 @@ impl App {
         let (scanner, events) = Scanner::new(config.scan);
         let root = safety.root().to_path_buf();
         let key = scanner.start(root.clone());
-        let disk = disk_space(&root);
+        let disks = list_disks(&root);
         let tree = Tree::new(root, key, Classifier::new(config.classify.clone()));
         let mut app = App {
             config,
@@ -390,7 +482,12 @@ impl App {
             dialog: None,
             help: false,
             message: None,
-            disk,
+            screen: Page::CleanUp,
+            disks,
+            disk_cursor: 0,
+            disks_read: Instant::now(),
+            scanned_at: None,
+            restore: None,
             dirty: false,
             rebuilt: Instant::now(),
             quit: false,
@@ -492,7 +589,9 @@ impl App {
                     self.walks = self.walks.saturating_sub(1);
                     if self.walks == 0 {
                         self.scan_time.get_or_insert_with(|| self.started.elapsed());
-                        self.disk = disk_space(self.tree.root_path());
+                        self.scanned_at.get_or_insert_with(Instant::now);
+                        self.read_disks();
+                        self.restore_marks();
                         self.start_dupes();
                     }
                 }
@@ -631,7 +730,7 @@ impl App {
     fn after_removal(&mut self) {
         let tree = &self.tree;
         self.marks.retain(|&id| !tree.node(id).removed);
-        self.disk = disk_space(self.tree.root_path());
+        self.read_disks();
         self.trim_stack();
         self.rebuild();
     }
@@ -699,21 +798,21 @@ impl App {
     }
 
     /// The copies of group `index`, each labelled by what tells it apart: the
-    /// folder it is in, plus its file name when the names differ.
+    /// folder it is in, plus its file name when another copy is in the same folder.
     pub(crate) fn copy_labels(&self, index: usize) -> Vec<(NodeId, String)> {
         let copies = self.copies(index);
-        let mixed = copies
-            .windows(2)
-            .any(|w| self.tree.node(w[0]).name != self.tree.node(w[1]).name);
+        let folders: Vec<_> = copies.iter().map(|&id| self.tree.node(id).parent).collect();
         copies
             .into_iter()
             .map(|id| {
+                let folder = self.tree.node(id).parent;
+                let shared = folders.iter().filter(|&&f| f == folder).count() > 1;
                 let path = self.tree.path(id);
                 let relative = path.strip_prefix(self.tree.root_path()).unwrap_or(&path);
                 let label = match relative.parent() {
                     Some(parent) if !parent.as_os_str().is_empty() => {
                         let folder = display_name(parent.as_os_str());
-                        if mixed {
+                        if shared {
                             format!("{folder}/{}", display_name(&self.tree.node(id).name))
                         } else {
                             folder
@@ -933,6 +1032,20 @@ impl App {
         }
     }
 
+    /// Marks an item in place of anything marked inside it.
+    fn mark(&mut self, id: NodeId) {
+        let inside: Vec<NodeId> = self
+            .marks
+            .iter()
+            .copied()
+            .filter(|&m| self.is_inside(m, id))
+            .collect();
+        for mark in inside {
+            self.marks.remove(&mark);
+        }
+        self.marks.insert(id);
+    }
+
     fn toggle_mark(&mut self) {
         let Some(row) = self.current() else { return };
         let id = match row.key {
@@ -965,16 +1078,7 @@ impl App {
                 self.message = Some(format!("Can't mark {name}: {why}"));
                 return;
             }
-            let inside: Vec<NodeId> = self
-                .marks
-                .iter()
-                .copied()
-                .filter(|&m| self.is_inside(m, id))
-                .collect();
-            for mark in inside {
-                self.marks.remove(&mark);
-            }
-            self.marks.insert(id);
+            self.mark(id);
         }
         if self.view == View::Marked && self.stack.is_empty() {
             // The row left the list; the cursor keeps its place.
@@ -1208,6 +1312,144 @@ impl App {
         });
     }
 
+    /// How long ago the tree was read, once it has been.
+    pub(crate) fn scanned_ago(&self) -> Option<String> {
+        self.scanned_at.map(ago)
+    }
+
+    pub(crate) fn disks_ago(&self) -> String {
+        ago(self.disks_read)
+    }
+
+    fn read_disks(&mut self) {
+        self.disks = list_disks(self.tree.root_path());
+        self.disks_read = Instant::now();
+        self.disk_cursor = self.disk_cursor.min(self.disks.len().saturating_sub(1));
+    }
+
+    /// What fills a disk, in the order of its bar. Free space comes last.
+    pub(crate) fn segments(&self, disk: &Disk) -> Vec<Segment> {
+        let mut out = Vec::new();
+        let mut add = |part, label: String, size| {
+            if size > 0 {
+                out.push(Segment { part, label, size });
+            }
+        };
+        if disk.scanned && !self.scanning() {
+            let root = self.tree.node(self.tree.root());
+            let mut folders: Vec<_> = root
+                .children
+                .iter()
+                .map(|&id| self.tree.node(id))
+                .filter(|node| node.kind == EntryKind::Dir)
+                .collect();
+            folders.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+            folders.truncate(NAMED_FOLDERS);
+            let named = folders
+                .iter()
+                .fold(0u64, |sum, n| sum.saturating_add(n.size));
+            for (rank, node) in folders.into_iter().enumerate() {
+                add(Fill::Folder(rank), display_name(&node.name), node.size);
+            }
+            let name = if self.config.home.as_deref() == Some(self.tree.root_path()) {
+                "~".to_string()
+            } else {
+                display_name(&root.name)
+            };
+            add(
+                Fill::Other,
+                format!("Other in {name}"),
+                root.size.saturating_sub(named),
+            );
+            add(
+                Fill::Outside,
+                format!("Outside {name}"),
+                disk.used().saturating_sub(root.size),
+            );
+        } else {
+            add(Fill::Used, "Used".to_string(), disk.used());
+        }
+        add(Fill::Free, "Free".to_string(), disk.available);
+        out
+    }
+
+    /// Reads the whole tree again. Marks are put back when it finishes, except on
+    /// duplicates, which must be compared again first.
+    fn rescan_all(&mut self) {
+        if self.scanning() || !self.scanner.is_idle() {
+            self.message = Some("Wait for the scan to finish".into());
+            return;
+        }
+        let copies: HashSet<NodeId> = match &self.dupes {
+            Dupes::Done(groups) => groups.iter().flat_map(|g| g.ids.iter().copied()).collect(),
+            _ => HashSet::new(),
+        };
+        let paths: Vec<PathBuf> = self
+            .marks
+            .iter()
+            .filter(|id| !copies.contains(id))
+            .map(|&id| self.tree.path(id))
+            .collect();
+        let restore = Restore {
+            copies: self.marks.len() - paths.len(),
+            paths,
+        };
+        self.scanned_at = None;
+        self.rescan_node(self.tree.root());
+        let mut message = "Rescanning everything…".to_string();
+        if !restore.paths.is_empty() {
+            message += &format!(
+                " {} will be marked again after it",
+                items_text(restore.paths.len())
+            );
+        }
+        self.message = Some(message);
+        self.restore = Some(restore);
+    }
+
+    /// Ends a full rescan: puts marks back and says which ones are gone.
+    fn restore_marks(&mut self) {
+        let Some(Restore { paths, copies }) = self.restore.take() else {
+            return;
+        };
+        let mut gone = 0;
+        for path in paths {
+            match self.find(&path) {
+                // Something above it was marked while the scan ran.
+                Some(id) if self.marked_ancestor(id).is_some() => {}
+                Some(id) if self.refusal(id).is_none() && !self.tree.has_unknown(id) => {
+                    self.mark(id);
+                }
+                _ => gone += 1,
+            }
+        }
+        let mut notes = Vec::new();
+        if gone > 0 {
+            notes.push(format!(
+                "{} no longer there or can't be marked",
+                items_text(gone)
+            ));
+        }
+        if copies > 0 {
+            notes.push(format!(
+                "{} unmarked, as duplicates must be compared again",
+                items_text(copies)
+            ));
+        }
+        self.message = (!notes.is_empty()).then(|| format!("Rescanned. {}", notes.join("; ")));
+    }
+
+    fn find(&self, path: &Path) -> Option<NodeId> {
+        let rest = path.strip_prefix(self.tree.root_path()).ok()?;
+        rest.iter().try_fold(self.tree.root(), |at, name| {
+            let children = &self.tree.node(at).children;
+            children
+                .iter()
+                .copied()
+                .find(|&c| &*self.tree.node(c).name == name)
+        })
+    }
+
     fn rescan(&mut self) {
         let Some(row) = self.current() else { return };
         let dir = row
@@ -1338,6 +1580,8 @@ impl App {
             }
         } else if self.filtering {
             self.filter_key(key.code);
+        } else if self.screen == Page::Disks {
+            self.disks_key(key.code);
         } else {
             self.main_key(key.code);
         }
@@ -1403,6 +1647,23 @@ impl App {
         }
     }
 
+    fn disks_key(&mut self, code: KeyCode) {
+        let last = self.disks.len().saturating_sub(1);
+        match code {
+            KeyCode::Char('d') | KeyCode::Esc => self.screen = Page::CleanUp,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.disk_cursor = self.disk_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.disk_cursor = (self.disk_cursor + 1).min(last);
+            }
+            KeyCode::Char('r') => self.read_disks(),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('q') => self.quit(),
+            _ => {}
+        }
+    }
+
     fn main_key(&mut self, code: KeyCode) {
         let views = View::ALL.len();
         let index = View::ALL.iter().position(|&v| v == self.view).unwrap_or(0);
@@ -1448,7 +1709,9 @@ impl App {
                     reveal(&self.tree.path(id));
                 }
             }
-            KeyCode::Char('r') => self.rescan(),
+            KeyCode::Char('r') => self.rescan_all(),
+            KeyCode::Char('R') => self.rescan(),
+            KeyCode::Char('d') => self.screen = Page::Disks,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('q') => self.quit(),
             _ => {}

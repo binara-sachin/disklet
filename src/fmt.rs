@@ -58,7 +58,8 @@ pub fn files_text(count: u64) -> String {
     format!("{} {noun}", human_count(count))
 }
 
-/// Formats a byte count with decimal units in at most 8 characters.
+/// Formats a byte count with decimal units in at most 7 characters: one decimal
+/// below 100 GB, none from there to the next unit.
 pub fn human_size(bytes: u64) -> String {
     if bytes < 1000 {
         return format!("{bytes} B");
@@ -74,8 +75,12 @@ pub fn human_size(bytes: u64) -> String {
     let mut unit: u128 = 1_000_000_000;
     for name in ["GB", "TB", "PB"] {
         let tenths = rounded(unit / 10);
-        if tenths < 10_000 {
+        if tenths < 1_000 {
             return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+        let whole = rounded(unit);
+        if whole < 1000 {
+            return format!("{whole} {name}");
         }
         unit *= 1000;
     }
@@ -206,6 +211,35 @@ pub fn truncate_keep_parent_start(s: &str, width: usize) -> String {
         }
     }
     truncate_keep_leaf(s, width)
+}
+
+/// Shortens a folder path by dropping folders from the left, as in `…/Archive/old`.
+pub fn truncate_keep_end(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_string();
+    }
+    s.match_indices('/')
+        .map(|(slash, _)| &s[slash..])
+        // One column is needed for the ellipsis.
+        .find(|end| end.width() < width)
+        .map_or_else(|| truncate_keep_leaf(s, width), |end| format!("…{end}"))
+}
+
+/// Renders a half-height bar exactly `cells` columns wide, in half cells. Bars on
+/// neighbouring rows do not touch.
+pub fn half_bar(fraction: f64, cells: usize) -> String {
+    let fraction = if fraction.is_nan() {
+        0.0
+    } else {
+        fraction.clamp(0.0, 1.0)
+    };
+    let halves = (fraction * cells as f64 * 2.0).round() as usize;
+    let mut out = "▄".repeat(halves / 2);
+    if !halves.is_multiple_of(2) {
+        out.push('▖');
+    }
+    out.extend(std::iter::repeat_n(' ', cells - halves.div_ceil(2)));
+    out
 }
 
 /// Renders a horizontal eighth-block bar exactly `cells` columns wide.
