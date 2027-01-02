@@ -64,7 +64,9 @@ disklet --summary ~/src  # print totals and exit, no interface
 
 ### The screen
 
-The left column lists seven views. The middle column is where you are. The right column previews the row under the cursor: the contents of a folder, or details of a file.
+The window has two pages, **Clean up** and **Disks**, and `d` switches between them. Its top edge shows the page, what was scanned and how long ago.
+
+On **Clean up**, the left column lists seven views. The middle column is where you are. The right column previews the row under the cursor: the contents of a folder, or details of a file.
 
 1. **Folders**: the tree, largest first.
 2. **Large files**: single files over the threshold.
@@ -73,6 +75,8 @@ The left column lists seven views. The middle column is where you are. The right
 5. **Old downloads**: items in your Downloads folder untouched for six months.
 6. **Duplicates**: files with identical content, compared after the scan when you first open the view. Disklet never picks which copy to remove.
 7. **Marked**: everything you have marked, wherever you marked it.
+
+**Disks** lists your mounted disks with their size, used and free space, much like `df -h`. For the disk you scanned, a bar shows which folders fill it. For another disk, it gives the command that scans it.
 
 ### Keys
 
@@ -90,7 +94,9 @@ The left column lists seven views. The middle column is where you are. The right
 | `/` | Filter the column by name or folder |
 | `s` | Sort by size, name or last used |
 | `o` | Reveal in the file manager |
-| `r` | Rescan the folder under the cursor |
+| `r` | Rescan everything and keep your marks; on the Disks page, read the disks again |
+| `R` | Rescan the folder under the cursor and unmark what is inside it |
+| `d` | Disks page, and back (`esc` also goes back) |
 | `n` | Dry run on or off |
 | `?` | Help |
 | `q` | Quit |
@@ -177,7 +183,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-- The code is split so that everything except terminal I/O is testable without a terminal: `scan` (parallel walker), `model` (the tree), `classify` (category rules), `dupes`, `safety` and `delete`, `app` (state machine) and `ui` (rendering). See [docs/decisions.md](docs/decisions.md) for why things are the way they are, and [docs/design/columns.md](docs/design/columns.md) for the screen design.
+- The code is split so that everything except terminal I/O is testable without a terminal: `scan` (parallel walker), `model` (the tree), `classify` (category rules), `dupes`, `disks` (mounted disks), `safety` and `delete`, `app` (state machine) and `ui` (rendering). See [docs/decisions.md](docs/decisions.md) for why things are the way they are, and [docs/design/columns.md](docs/design/columns.md) for the screen design.
 - **Never test removal on real files.** Tests build their fixtures in a temporary folder. `python3 scripts/gen-fixture.py demo <dir>` creates a fake home folder to try the app on: `disklet <dir> --home <dir> --large-file-min 5MB`.
 - Fixtures must not contain files named like credentials (`.ssh`, keychains). Security software may react to them, and the protection rules for those paths are tested on path strings alone.
 - One test moves a file to the real Trash. It runs only when `DISKLET_TEST_REAL_TRASH=1`, which CI sets.
