@@ -22,8 +22,8 @@ Status: v0.1. macOS is the main target and Linux is supported. It builds and pas
 **Prebuilt binaries** for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64) are attached to each [release](https://github.com/binara-sachin/disklet/releases). Unpack the archive and put `disklet` somewhere on your `PATH`:
 
 ```bash
-tar -xzf disklet-v0.1.1-aarch64-apple-darwin.tar.gz
-sudo mv disklet-v0.1.1-aarch64-apple-darwin/disklet /usr/local/bin/
+tar -xzf disklet-v0.2.0-aarch64-apple-darwin.tar.gz
+sudo mv disklet-v0.2.0-aarch64-apple-darwin/disklet /usr/local/bin/
 ```
 
 **With Cargo** (Rust 1.88 or newer):
