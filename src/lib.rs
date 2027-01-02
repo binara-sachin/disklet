@@ -7,6 +7,7 @@
 //! - [`model`] is the in-memory tree those batches are applied to.
 //! - [`classify`] decides which entries are reclaimable and why.
 //! - [`dupes`] finds duplicate files on demand.
+//! - [`disks`] lists the mounted disks.
 //! - [`safety`] and [`delete`] decide what may be removed and remove it.
 //! - [`app`] is the UI state machine and [`ui`] renders it.
 
@@ -14,6 +15,7 @@ pub mod app;
 pub mod classify;
 pub mod cli;
 pub mod delete;
+pub mod disks;
 pub mod dupes;
 pub mod fmt;
 pub mod model;

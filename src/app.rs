@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::classify::{Category, Classifier, ClassifyConfig};
 use crate::delete::{self, Method, Outcome, Part, Plan, PlanItem, Progress, Remover, Report};
+use crate::disks::{Disk, Reader};
 use crate::dupes::{self, DupeEvent, Group};
 use crate::fmt::{display_name, items_text, strip_verbatim};
 use crate::model::{NodeId, Tree};
@@ -279,30 +280,6 @@ pub(crate) enum Page {
     Disks,
 }
 
-/// A mounted disk, as `df` lists it.
-#[derive(Clone, Debug)]
-pub struct Disk {
-    /// Name shown to the user.
-    pub name: String,
-    /// Device or share it is mounted from.
-    pub device: String,
-    /// Folder it is mounted on.
-    pub mount: PathBuf,
-    /// Size in bytes.
-    pub total: u64,
-    /// Bytes the user can still write.
-    pub available: u64,
-    /// The scanned folder is on this disk.
-    pub scanned: bool,
-}
-
-impl Disk {
-    /// Bytes in use.
-    pub fn used(&self) -> u64 {
-        self.total.saturating_sub(self.available)
-    }
-}
-
 /// What a part of a disk's usage bar stands for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Fill {
@@ -374,7 +351,11 @@ pub struct App {
     /// Mounted disks, the scanned one first.
     pub(crate) disks: Vec<Disk>,
     pub(crate) disk_cursor: usize,
-    disks_read: Instant,
+    disk_reader: Reader,
+    /// When the disks were last read, once they have been.
+    disks_read: Option<Instant>,
+    /// Ages on screen in whole minutes: of the scan and of the list of disks.
+    minutes: [Option<u64>; 2],
     /// When the last walk of the whole tree finished.
     scanned_at: Option<Instant>,
     /// What to do once a full rescan finishes.
@@ -388,30 +369,13 @@ pub struct App {
     rescans: Vec<NodeId>,
 }
 
-/// The mounted disks. TODO: list the others (`getmntinfo`, `/proc/self/mountinfo`).
-fn list_disks(root: &Path) -> Vec<Disk> {
-    let space = |path: &Path| {
-        Some((
-            fs4::total_space(path).ok()?,
-            fs4::available_space(path).ok()?,
-        ))
-    };
-    space(root)
-        .map(|(total, available)| Disk {
-            name: "Disk".into(),
-            device: String::new(),
-            mount: PathBuf::from("/"),
-            total,
-            available,
-            scanned: true,
-        })
-        .into_iter()
-        .collect()
+fn minutes_since(then: Instant) -> u64 {
+    then.elapsed().as_secs() / 60
 }
 
 /// A time since `then`, as in `just now` or `12 min ago`.
 fn ago(then: Instant) -> String {
-    match then.elapsed().as_secs() / 60 {
+    match minutes_since(then) {
         0 => "just now".to_string(),
         minutes @ 1..60 => format!("{minutes} min ago"),
         minutes => format!("{} h ago", minutes / 60),
@@ -453,7 +417,7 @@ impl App {
         let (scanner, events) = Scanner::new(config.scan);
         let root = safety.root().to_path_buf();
         let key = scanner.start(root.clone());
-        let disks = list_disks(&root);
+        let disk_reader = Reader::new(root.clone());
         let tree = Tree::new(root, key, Classifier::new(config.classify.clone()));
         let mut app = App {
             config,
@@ -483,9 +447,11 @@ impl App {
             help: false,
             message: None,
             screen: Page::CleanUp,
-            disks,
+            disks: Vec::new(),
             disk_cursor: 0,
-            disks_read: Instant::now(),
+            disk_reader,
+            disks_read: None,
+            minutes: [None; 2],
             scanned_at: None,
             restore: None,
             dirty: false,
@@ -495,6 +461,7 @@ impl App {
             dry_run_locked: false,
             rescans: Vec::new(),
         };
+        app.disk_reader.start();
         app.rebuild();
         Ok(app)
     }
@@ -530,9 +497,10 @@ impl App {
         self.quit
     }
 
-    /// True while scanning, hashing or removing.
+    /// True while scanning, hashing, removing or reading the disks.
     pub fn is_busy(&self) -> bool {
         self.scanning()
+            || self.disk_reader.is_reading()
             || matches!(self.dupes, Dupes::Running { .. })
             || matches!(self.dialog, Some(Dialog::Removing { .. }))
     }
@@ -557,6 +525,8 @@ impl App {
         let mut changed = scanned;
         changed |= self.pump_dupes();
         changed |= self.pump_removal();
+        changed |= self.pump_disks();
+        changed |= self.pump_ages();
         let rescanned = self.start_queued_rescan();
         changed |= rescanned;
         if scanned || rescanned {
@@ -590,7 +560,7 @@ impl App {
                     if self.walks == 0 {
                         self.scan_time.get_or_insert_with(|| self.started.elapsed());
                         self.scanned_at.get_or_insert_with(Instant::now);
-                        self.read_disks();
+                        self.disk_reader.start();
                         self.restore_marks();
                         self.start_dupes();
                     }
@@ -730,7 +700,7 @@ impl App {
     fn after_removal(&mut self) {
         let tree = &self.tree;
         self.marks.retain(|&id| !tree.node(id).removed);
-        self.read_disks();
+        self.disk_reader.start();
         self.trim_stack();
         self.rebuild();
     }
@@ -1317,18 +1287,37 @@ impl App {
         self.scanned_at.map(ago)
     }
 
-    pub(crate) fn disks_ago(&self) -> String {
-        ago(self.disks_read)
+    /// How long ago the disks were read, once they have been.
+    pub(crate) fn disks_ago(&self) -> Option<String> {
+        self.disks_read.map(ago)
     }
 
-    fn read_disks(&mut self) {
-        self.disks = list_disks(self.tree.root_path());
-        self.disks_read = Instant::now();
-        self.disk_cursor = self.disk_cursor.min(self.disks.len().saturating_sub(1));
+    fn pump_disks(&mut self) -> bool {
+        let Some(disks) = self.disk_reader.poll() else {
+            return false;
+        };
+        // The cursor stays on its disk.
+        let current = self.disks.get(self.disk_cursor).map(|d| &d.mount);
+        self.disk_cursor = disks
+            .iter()
+            .position(|d| Some(&d.mount) == current)
+            .unwrap_or_else(|| self.disk_cursor.min(disks.len().saturating_sub(1)));
+        self.disks = disks;
+        self.disks_read = Some(Instant::now());
+        true
+    }
+
+    /// True when an age on screen, as in `12 min ago`, is out of date.
+    fn pump_ages(&mut self) -> bool {
+        let minutes = [self.scanned_at, self.disks_read].map(|then| then.map(minutes_since));
+        std::mem::replace(&mut self.minutes, minutes) != minutes
     }
 
     /// What fills a disk, in the order of its bar. Free space comes last.
     pub(crate) fn segments(&self, disk: &Disk) -> Vec<Segment> {
+        let Some(space) = disk.space else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         let mut add = |part, label: String, size| {
             if size > 0 {
@@ -1364,12 +1353,12 @@ impl App {
             add(
                 Fill::Outside,
                 format!("Outside {name}"),
-                disk.used().saturating_sub(root.size),
+                space.used.saturating_sub(root.size),
             );
         } else {
-            add(Fill::Used, "Used".to_string(), disk.used());
+            add(Fill::Used, "Used".to_string(), space.used);
         }
-        add(Fill::Free, "Free".to_string(), disk.available);
+        add(Fill::Free, "Free".to_string(), space.available);
         out
     }
 
@@ -1657,7 +1646,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.disk_cursor = (self.disk_cursor + 1).min(last);
             }
-            KeyCode::Char('r') => self.read_disks(),
+            KeyCode::Char('r') => self.disk_reader.start(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('q') => self.quit(),
             _ => {}

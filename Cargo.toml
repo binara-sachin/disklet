@@ -24,6 +24,13 @@ unicode-width = "0.2.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+] }
+
 [profile.release]
 # A panic on any thread ends the process, after the terminal is restored.
 panic = "abort"

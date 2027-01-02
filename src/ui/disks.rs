@@ -3,6 +3,7 @@
 use ratatui::buffer::Buffer;
 
 use crate::app::App;
+use crate::disks::Space;
 use crate::fmt::{display_path, half_bar, human_size, truncate_middle};
 
 use super::columns::used_text;
@@ -23,12 +24,19 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
         );
     };
     let Some(disk) = app.disks.get(app.disk_cursor) else {
-        put(buf, x, 2, inner, "No disks found.", dim());
+        let text = if app.disks_ago().is_none() {
+            "Reading the disks…"
+        } else {
+            "No disks found."
+        };
+        put(buf, x, 2, inner, text, dim());
         return;
     };
 
     put(buf, x, 2, inner, &disk.name, bold());
-    right(buf, 2, &used_text(disk.used(), disk.total), plain());
+    if let Some(space) = disk.space {
+        right(buf, 2, &used_text(space.used, space.total), plain());
+    }
     let segments = app.segments(disk);
     for y in [4, 5] {
         usage_bar(buf, x, y, inner, &segments);
@@ -46,7 +54,9 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
             segment,
         );
     }
-    let note = if app.scanning() && disk.scanned {
+    let note = if disk.space.is_none() {
+        "This disk did not answer. Press r to ask it again.".to_string()
+    } else if app.scanning() && disk.scanned {
         "The folders appear here when the scan finishes.".to_string()
     } else if disk.scanned {
         String::new()
@@ -59,7 +69,17 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
     put(buf, x, 9, inner, &note, dim());
 
     let top = if layout.wide { 11 } else { 10 };
-    rule(buf, layout, top, "All disks", plain());
+    let bottom = layout.height - 4;
+    // The list follows the cursor when it is longer than the window.
+    let visible = usize::from(bottom - top - 2);
+    let first = (app.disk_cursor + 1).saturating_sub(visible);
+    let title = if app.disks.len() > visible {
+        let last = app.disks.len().min(first + visible);
+        format!("All disks, {} to {last} of {}", first + 1, app.disks.len())
+    } else {
+        "All disks".to_string()
+    };
+    rule(buf, layout, top, &title, plain());
     // The filesystem goes first when the mount points need the room.
     let full = layout.width >= 108;
     let name = 17;
@@ -79,18 +99,15 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
         },
     );
     put(buf, x, top + 1, inner, &head, dim());
-    let bottom = layout.height - 4;
-    for (i, disk) in app.disks.iter().enumerate() {
-        let y = top + 2 + i as u16;
-        if y >= bottom {
-            break;
-        }
+    let shown = app.disks.iter().enumerate().skip(first).take(visible);
+    for (y, (i, disk)) in (top + 2..).zip(shown) {
         let style = if i == app.disk_cursor {
             reversed()
         } else {
             plain()
         };
-        let share = disk.used() as f64 / disk.total.max(1) as f64;
+        let share = disk.space.map(|s| s.share());
+        let size = |of: fn(Space) -> u64| disk.space.map_or("--".into(), |s| human_size(of(s)));
         let text = format!(
             "{}{}{}{}{}{}",
             pad(&truncate_middle(&disk.name, name - 2), name),
@@ -98,14 +115,17 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
                 &truncate_middle(&disk.device, device.saturating_sub(2)),
                 device
             ),
-            pad_left(&human_size(disk.total), 8),
-            pad_left(&human_size(disk.used()), 10),
-            pad_left(&human_size(disk.available), 10),
-            pad_left(&format!("{:.0}%", share * 100.0), 7),
+            pad_left(&size(|s| s.total), 8),
+            pad_left(&size(|s| s.used), 10),
+            pad_left(&size(|s| s.available), 10),
+            pad_left(
+                &share.map_or("--".into(), |s| format!("{:.0}%", s * 100.0)),
+                7
+            ),
         );
         let mut at = put(buf, x, y, inner, &text, style) + 3;
         if layout.wide {
-            at = put(buf, at, y, 10, &half_bar(share, 10), plain()) + 2;
+            at = put(buf, at, y, 10, &half_bar(share.unwrap_or(0.0), 10), plain()) + 2;
         }
         let room = (layout.width - 2).saturating_sub(at);
         put(
@@ -120,5 +140,7 @@ pub(super) fn draw(buf: &mut Buffer, app: &App, layout: Layout) {
     rule(buf, layout, bottom, "", plain());
     let note = "System volumes sharing a disk's space are left out.";
     put(buf, x, bottom + 1, inner, note, dim());
-    right(buf, bottom + 1, &format!("read {}", app.disks_ago()), dim());
+    if let Some(ago) = app.disks_ago() {
+        right(buf, bottom + 1, &format!("read {ago}"), dim());
+    }
 }
